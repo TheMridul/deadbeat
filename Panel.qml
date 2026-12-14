@@ -32,13 +32,19 @@ Panel {
   property bool cursorActive: false
   property bool enterPressed: false
   property string message: ""
-  property string pendingId: ""
+  property var pendingIds: []
+  property var removalQueue: []
   property string pendingName: ""
 
-  readonly property var summary: Model.summary(jobs)
-  readonly property var rows: Model.sorted(jobs.filter(function(job) { return job.id !== root.pendingId }))
+  readonly property var rows: Model.sorted(jobs.filter(function(job) {
+    return root.pendingIds.indexOf(job.id) < 0 && root.removalQueue.indexOf(job.id) < 0
+  }))
+  readonly property var summary: Model.summary(rows)
+  readonly property var finishedIds: Model.finishedIds(rows)
   readonly property bool checking: checkProc.running
   readonly property bool shown: !hideWhenIdle || jobs.length > 0 || !installed
+
+  onRowsChanged: selected = Math.max(0, Math.min(selected, Math.min(rows.length, maxRows) - 1))
 
   function tick() { now = Math.floor(Date.now() / 1000) }
 
@@ -101,21 +107,37 @@ Panel {
   function remove(job) {
     if (!job) return
     commitRemoval()
-    pendingId = job.id
+    pendingIds = [job.id]
     pendingName = job.name
     removeTimer.restart()
   }
 
+  function clearFinished() {
+    var ids = finishedIds
+    if (ids.length === 0) return
+    commitRemoval()
+    pendingIds = ids
+    pendingName = ""
+    removeTimer.restart()
+  }
+
   function commitRemoval() {
-    if (pendingId === "") return
+    if (pendingIds.length === 0) return
     removeTimer.stop()
-    Quickshell.execDetached(["deadbeat", "remove", pendingId])
-    pendingId = ""
+    removalQueue = removalQueue.concat(pendingIds)
+    pendingIds = []
+    removeNext()
+  }
+
+  function removeNext() {
+    if (removeProc.running || removalQueue.length === 0) return
+    removeProc.command = ["deadbeat", "remove", removalQueue[0]]
+    removeProc.running = true
   }
 
   function undo() {
     removeTimer.stop()
-    pendingId = ""
+    pendingIds = []
   }
 
   onOpenedChanged: {
@@ -158,6 +180,21 @@ Panel {
     id: checkProc
     command: ["deadbeat", "check", "--json"]
     onExited: root.reload()
+  }
+
+  Process {
+    id: removeProc
+    onExited: function(code) {
+      if (code === 0) {
+        var id = root.removalQueue[0]
+        root.jobs = root.jobs.filter(function(job) { return job.id !== id })
+      } else {
+        root.message = strings.t("cannotRemove")
+      }
+      root.removalQueue = root.removalQueue.slice(1)
+      root.reload()
+      Qt.callLater(root.removeNext)
+    }
   }
 
   Process {
@@ -298,6 +335,20 @@ Panel {
 
         PanelSeparator { foreground: root.bar.foreground }
 
+        Label {
+          visible: root.installed && root.finishedIds.length > 0
+          text: strings.t("clearFinished")
+          color: Commons.Color.accent
+          font.pixelSize: Style.font.bodySmall
+          font.bold: true
+
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.clearFinished()
+          }
+        }
+
         // ---------- Not installed ----------
         Column {
           width: parent.width
@@ -311,7 +362,7 @@ Panel {
         // ---------- Nothing to watch ----------
         Label {
           width: parent.width
-          visible: root.installed && root.rows.length === 0 && root.pendingId === ""
+          visible: root.installed && root.rows.length === 0 && root.pendingIds.length === 0
           wrapMode: Text.Wrap
           color: Commons.Color.muted
           text: strings.t("empty")
@@ -441,7 +492,7 @@ Panel {
         // ---------- Undo a removal ----------
         Item {
           width: parent.width
-          visible: root.pendingId !== ""
+          visible: root.pendingIds.length > 0
           implicitHeight: removedLine.implicitHeight
 
           Label {
@@ -449,7 +500,8 @@ Panel {
             anchors.left: parent.left
             anchors.right: undoLink.left
             anchors.rightMargin: Style.space(8)
-            text: strings.t("removed").arg(root.pendingName)
+            text: root.pendingName !== "" ? strings.t("removed").arg(root.pendingName)
+              : strings.tn("cleared", root.pendingIds.length).arg(Commons.I18n.formatNumber(root.pendingIds.length))
             font.pixelSize: Style.font.bodySmall
           }
 

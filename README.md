@@ -94,6 +94,9 @@ deadbeat remove ID        # stop watching; the job keeps running
 
 Click the bar icon, or bind `omarchy-shell deadbeat toggle` to a key. It
 shows a count while jobs run, and turns red when one stalls or fails.
+Click **Clear finished** to dismiss all done, failed and ended jobs, including
+those beyond the ten visible rows. **Undo (U)** restores them for four seconds.
+Running, stalled and unknown jobs stay in the list; clearing keeps job logs.
 
 | Key | Action |
 |---|---|

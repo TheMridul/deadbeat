@@ -85,6 +85,12 @@ function sorted(jobs) {
   })
 }
 
+function finishedIds(jobs) {
+  return jobs.filter(function(job) {
+    return job.state === "done" || job.state === "failed" || job.state === "ended"
+  }).map(function(job) { return job.id })
+}
+
 // How long ago, as a catalog key and a count, so the caller translates it.
 function ago(then, now) {
   if (then <= 0) return null
