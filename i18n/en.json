@@ -26,5 +26,8 @@
   "cannotOpen": "Nothing to open for this job",
   "aws.left": "AWS: %1 h %2 min left",
   "aws.minutes": "AWS: %1 min left",
-  "aws.ended": "AWS: session ended"
+  "aws.ended": "AWS: session ended",
+  "clearFinished": "Clear finished",
+  "cleared": {"one": "Cleared %1 finished job.", "other": "Cleared %1 finished jobs."},
+  "cannotRemove": "Could not clear a job. Try again."
 }

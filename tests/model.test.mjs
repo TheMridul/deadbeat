@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs"
 import vm from "node:vm"
 
 const source = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(".pragma library", "")
-const inner = vm.runInNewContext(source + "; ({ parseJobs, summary, sorted, ago, followCommand, parseAws, remotePath })")
+const inner = vm.runInNewContext(source + "; ({ parseJobs, summary, sorted, finishedIds, ago, followCommand, parseAws, remotePath })")
 // Values from another context fail strict deep equality, so copy them out.
 const plain = (value) => (value === null || value === undefined ? value : JSON.parse(JSON.stringify(value)))
 const Model = Object.fromEntries(Object.entries(inner).map(([name, fn]) => [name, (...args) => plain(fn(...args))]))
@@ -82,4 +82,14 @@ test("aws badge data", () => {
   const aws = Model.parseAws('{"active": true, "seconds_left": 600}')
   assert.equal(aws.active, true)
   assert.equal(aws.secondsLeft, 600)
+})
+
+test("clear finished includes hidden rows and preserves active or uncertain jobs", () => {
+  const jobs = Array.from({ length: 15 }, (_, i) => ({ id: String(i), state: "failed" }))
+  jobs.push({ id: "done", state: "done" }, { id: "ended", state: "ended" },
+    { id: "running", state: "running" }, { id: "stalled", state: "stalled" },
+    { id: "unknown", state: "unknown" })
+  assert.deepEqual(Model.finishedIds(jobs), [...Array.from({ length: 15 }, (_, i) => String(i)), "done", "ended"])
+  assert.equal(jobs.length, 20)
+  assert.deepEqual(Model.finishedIds([]), [])
 })
