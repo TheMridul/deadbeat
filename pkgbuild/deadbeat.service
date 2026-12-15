@@ -4,3 +4,7 @@ Description=Check the jobs Deadbeat watches
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/deadbeat check
+# A check can start a job of its own (a Kaggle output download). setsid does
+# not take it out of this unit's cgroup, so the default control-group mode
+# would kill it the moment check exits.
+KillMode=process
