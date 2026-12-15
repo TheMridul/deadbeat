@@ -120,14 +120,22 @@ pub fn title(job: &Job) -> String {
     }
 }
 
-fn notify(job: &Job) {
+/// notify-send's arguments. The -- matters: a log line such as "--- epoch 3"
+/// or "--help" is otherwise read as an option, and the notification is lost.
+fn notify_args(job: &Job) -> Vec<String> {
     let urgency = if job.state == "failed" || job.state == "stalled" { "critical" } else { "normal" };
+    ["-a", "Deadbeat", "-i", "deadbeat", "-u", urgency, "--", &title(job), &job.detail].map(String::from).to_vec()
+}
+
+fn notify(job: &Job) {
     // An AppImage parent (T3 Code, for one) leaks its LD_LIBRARY_PATH, and
     // notify-send then loads the wrong libnotify and dies.
     let status = Command::new("notify-send")
         .env_remove("LD_LIBRARY_PATH")
-        .args(["-a", "Deadbeat", "-i", "deadbeat", "-u", urgency, &title(job), &job.detail])
+        .args(notify_args(job))
         .stdin(Stdio::null())
+        // Nothing notify-send prints may land in check --json's output.
+        .stdout(Stdio::null())
         .status();
     // To stderr, so the timer's journal shows whether each notification went
     // out; --json output on stdout stays clean.
@@ -198,6 +206,13 @@ mod tests {
         job.state = "done".into();
         job.spec.remove("output");
         assert!(output_download(&job).is_none());
+    }
+
+    #[test]
+    fn notification_text_is_never_read_as_options() {
+        let job = Job { name: "-x".into(), state: "stalled".into(), detail: "--help".into(), ..Job::default() };
+        let args = notify_args(&job);
+        assert_eq!(args[args.len() - 3..], ["--", "-x has stalled", "--help"]);
     }
 
     #[test]
