@@ -87,6 +87,57 @@ fn the_skill_installs_where_asked() {
 }
 
 #[test]
+fn a_notification_that_fails_is_sent_by_a_later_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    // Stands in for notify-send: fails while a "fail" file sits beside it,
+    // as when no notification daemon is up yet, and logs every call.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(
+        bin.join("notify-send"),
+        "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/calls\"\n[ ! -e \"$d/fail\" ]\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("notify-send"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(bin.join("fail"), "").unwrap();
+    let check = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_deadbeat"))
+            .args(["check", "--json"])
+            .env("DEADBEAT_STATE_DIR", &state)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()[0].clone()
+    };
+    let calls = || std::fs::read_to_string(bin.join("calls")).unwrap_or_default().lines().count();
+
+    let (ok, _, err) = deadbeat(&state, &["run", "--name", "greet", "--", "true"]);
+    assert!(ok, "{err}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let job = loop {
+        let job = check();
+        if job["state"] != "running" || Instant::now() > deadline {
+            break job;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!((&job["state"], &job["unsent"]), (&Value::from("done"), &Value::from("done")));
+    assert_eq!(calls(), 1);
+
+    // Still failing: tried again, still owed.
+    assert_eq!(check()["unsent"], "done");
+    assert_eq!(calls(), 2);
+
+    // The daemon is up: sent once, then never again.
+    std::fs::remove_file(bin.join("fail")).unwrap();
+    assert_eq!(check()["unsent"], "");
+    assert_eq!(calls(), 3);
+    check();
+    assert_eq!(calls(), 3);
+}
+
+#[test]
 fn a_kaggle_kernel_that_completes_fetches_its_output() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");

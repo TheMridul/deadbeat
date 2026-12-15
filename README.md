@@ -42,8 +42,10 @@ CLI on the PATH or in `./.venv/bin/` when you add the job, or takes
 `--kaggle PATH`, and uses the sign-in that CLI already has.
 
 Notifications go through `notify-send`, so Do Not Disturb silences them like
-any other app's. The timer's journal (`journalctl --user -u deadbeat`) logs
-each one it sends.
+any other app's. When one cannot be shown, say before the desktop has started,
+each later check tries it again for as long as the job stays in that state.
+The timer's journal (`journalctl --user -u deadbeat`) logs each one it sends
+or fails to send.
 
 ## Install
 

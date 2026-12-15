@@ -57,11 +57,20 @@ fn run(command: probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
     }
 }
 
+/// The notifications one check sends.
+#[derive(Default)]
+pub struct Alerts {
+    /// jobs that just stalled, finished, failed or ended
+    pub new: Vec<Job>,
+    /// jobs whose notification failed to show before, still in that state
+    pub retry: Vec<Job>,
+}
+
 /// Copies the results onto the stored jobs (which may have changed while the
-/// probes ran) and returns the jobs that need a notification: the ones that
-/// just stalled, finished, failed or ended.
-pub fn merge(stored: &mut [Job], results: &[Job]) -> Vec<Job> {
-    let mut to_notify = Vec::new();
+/// probes ran) and returns the notifications to send. Each one is claimed
+/// here, under the lock, so overlapping checks never both send it.
+pub fn merge(stored: &mut [Job], results: &[Job]) -> Alerts {
+    let mut alerts = Alerts::default();
     for job in stored.iter_mut() {
         let Some(result) = results.iter().find(|r| r.id == job.id) else { continue };
         // A check that overlapped this one, say the panel's and the timer's,
@@ -78,21 +87,33 @@ pub fn merge(stored: &mut [Job], results: &[Job]) -> Vec<Job> {
         job.checked = result.checked;
         if ALERTS.contains(&job.state.as_str()) && job.notified != job.state {
             job.notified = job.state.clone();
-            to_notify.push(job.clone());
+            job.unsent.clear();
+            alerts.new.push(job.clone());
         } else if job.state == "running" {
-            // Back to running, so the next stall gets its own notification.
+            // Back to running, so the next stall gets its own notification,
+            // and an unsent one about the last is stale.
             job.notified.clear();
+            job.unsent.clear();
+        } else if !job.unsent.is_empty() && job.unsent == job.state {
+            job.unsent.clear();
+            alerts.retry.push(job.clone());
         }
     }
-    to_notify
+    alerts
 }
 
 /// Merges the results under the store's lock, then notifies. Every check
 /// finishes here, so a job is announced once even when two checks overlap.
+/// A notification that fails to show (no desktop session yet, say) is marked
+/// unsent and tried again by the next check.
 pub fn record(store: &Store, results: &[Job]) -> Result<(), String> {
-    let to_notify = store.update(|stored| merge(stored, results))?;
-    for job in &to_notify {
-        notify(job);
+    let alerts = store.update(|stored| merge(stored, results))?;
+    let unsent: Vec<&Job> = alerts.new.iter().chain(&alerts.retry).filter(|job| !notify(job)).collect();
+    if !unsent.is_empty() {
+        store.update(|stored| mark_unsent(stored, &unsent))?;
+    }
+    // Only for a new ending: a retried notification must not fetch twice.
+    for job in &alerts.new {
         if let Some((name, command, dir)) = output_download(job) {
             // A job of its own, so a slow or failed download is watched and
             // announced like anything else.
@@ -105,6 +126,16 @@ pub fn record(store: &Store, results: &[Job]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Marks the notifications that failed to show, unless the job has moved on
+/// since: removed, or into another state.
+fn mark_unsent(stored: &mut [Job], unsent: &[&Job]) {
+    for job in stored.iter_mut() {
+        if unsent.iter().any(|u| u.id == job.id && u.state == job.state && job.notified == job.state) {
+            job.unsent = job.state.clone();
+        }
+    }
 }
 
 /// For a Kaggle job that just finished or failed and has --output, the job
@@ -128,22 +159,35 @@ pub fn title(job: &Job) -> String {
     }
 }
 
-fn notify(job: &Job) {
+/// notify-send's arguments. The -- matters: a log line such as "--- epoch 3"
+/// or "--help" is otherwise read as an option, and the notification is lost.
+fn notify_args(job: &Job) -> Vec<String> {
     let urgency = if job.state == "failed" || job.state == "stalled" { "critical" } else { "normal" };
+    ["-a", "Deadbeat", "-i", "deadbeat", "-u", urgency, "--", &title(job), &job.detail].map(String::from).to_vec()
+}
+
+/// Whether the notification was shown.
+fn notify(job: &Job) -> bool {
     // An AppImage parent (T3 Code, for one) leaks its LD_LIBRARY_PATH, and
     // notify-send then loads the wrong libnotify and dies.
     let status = Command::new("notify-send")
         .env_remove("LD_LIBRARY_PATH")
-        .args(["-a", "Deadbeat", "-i", "deadbeat", "-u", urgency, &title(job), &job.detail])
+        .args(notify_args(job))
         .stdin(Stdio::null())
+        // Nothing notify-send prints may land in check --json's output.
+        .stdout(Stdio::null())
         .status();
     // To stderr, so the timer's journal shows whether each notification went
     // out; --json output on stdout stays clean.
     match status {
-        Ok(status) if status.success() => eprintln!("deadbeat: notified \"{}\"", title(job)),
-        Ok(status) => eprintln!("deadbeat: notify-send failed ({status}) for \"{}\"", title(job)),
-        Err(e) => eprintln!("deadbeat: cannot run notify-send ({e}) for \"{}\"", title(job)),
+        Ok(status) if status.success() => {
+            eprintln!("deadbeat: notified \"{}\"", title(job));
+            return true;
+        }
+        Ok(status) => eprintln!("deadbeat: notify-send failed ({status}) for \"{}\"; will retry", title(job)),
+        Err(e) => eprintln!("deadbeat: cannot run notify-send ({e}) for \"{}\"; will retry", title(job)),
     }
+    false
 }
 
 #[cfg(test)]
@@ -157,22 +201,22 @@ mod tests {
         let mut result = stored;
 
         result.state = "stalled".into();
-        assert_eq!(merge(&mut jobs, &[result.clone()]).len(), 1);
-        assert_eq!(merge(&mut jobs, &[result.clone()]).len(), 0);
+        assert_eq!(merge(&mut jobs, &[result.clone()]).new.len(), 1);
+        assert_eq!(merge(&mut jobs, &[result.clone()]).new.len(), 0);
 
         result.state = "running".into();
-        assert_eq!(merge(&mut jobs, &[result.clone()]).len(), 0);
+        assert_eq!(merge(&mut jobs, &[result.clone()]).new.len(), 0);
         result.state = "stalled".into();
-        assert_eq!(merge(&mut jobs, &[result.clone()]).len(), 1);
+        assert_eq!(merge(&mut jobs, &[result.clone()]).new.len(), 1);
 
         result.state = "unknown".into();
-        assert_eq!(merge(&mut jobs, &[result.clone()]).len(), 0);
+        assert_eq!(merge(&mut jobs, &[result.clone()]).new.len(), 0);
         result.state = "failed".into();
-        assert_eq!(merge(&mut jobs, &[result.clone()]).len(), 1);
+        assert_eq!(merge(&mut jobs, &[result.clone()]).new.len(), 1);
 
         // A job removed while the probes ran is not brought back.
         let mut empty: Vec<Job> = Vec::new();
-        assert_eq!(merge(&mut empty, &[result]).len(), 0);
+        assert_eq!(merge(&mut empty, &[result]).new.len(), 0);
         assert!(empty.is_empty());
     }
 
@@ -197,13 +241,48 @@ mod tests {
         let mut jobs = vec![stored.clone()];
         let mut result = stored;
         result.state = "ended".into();
-        assert_eq!(merge(&mut jobs, &[result.clone()]).len(), 1);
+        assert_eq!(merge(&mut jobs, &[result.clone()]).new.len(), 1);
         assert_eq!(jobs[0].notified, "ended");
         // A failed check in between (an expired login) must not re-announce it.
         result.state = "unknown".into();
-        assert_eq!(merge(&mut jobs, &[result.clone()]).len(), 0);
+        assert_eq!(merge(&mut jobs, &[result.clone()]).new.len(), 0);
         result.state = "ended".into();
-        assert_eq!(merge(&mut jobs, &[result]).len(), 0);
+        assert_eq!(merge(&mut jobs, &[result]).new.len(), 0);
+    }
+
+    #[test]
+    fn a_notification_that_failed_is_retried_while_the_state_lasts() {
+        let stored = Job { id: "a".into(), kind: "ssh".into(), state: "running".into(), ..Job::default() };
+        let mut jobs = vec![stored.clone()];
+        let stalled = Job { state: "stalled".into(), ..stored.clone() };
+
+        let alerts = merge(&mut jobs, std::slice::from_ref(&stalled));
+        assert_eq!((alerts.new.len(), alerts.retry.len()), (1, 0));
+        mark_unsent(&mut jobs, &[&alerts.new[0]]);
+        assert_eq!(jobs[0].unsent, "stalled");
+
+        // The next check claims the retry once; an overlapping one gets none.
+        let alerts = merge(&mut jobs, std::slice::from_ref(&stalled));
+        assert_eq!((alerts.new.len(), alerts.retry.len()), (0, 1));
+        assert!(jobs[0].unsent.is_empty());
+        assert_eq!(merge(&mut jobs, std::slice::from_ref(&stalled)).retry.len(), 0);
+
+        // Failed again, and a failed check in between: still owed.
+        mark_unsent(&mut jobs, &[&stalled]);
+        let unknown = Job { state: "unknown".into(), ..stored.clone() };
+        assert_eq!(merge(&mut jobs, std::slice::from_ref(&unknown)).retry.len(), 0);
+        assert_eq!(merge(&mut jobs, std::slice::from_ref(&stalled)).retry.len(), 1);
+
+        // Back to running, the unsent stall is stale and dropped.
+        mark_unsent(&mut jobs, &[&stalled]);
+        merge(&mut jobs, std::slice::from_ref(&stored));
+        assert!(jobs[0].unsent.is_empty());
+
+        // A job that moved on before the failure is marked is left alone.
+        let alerts = merge(&mut jobs, std::slice::from_ref(&stalled));
+        merge(&mut jobs, &[Job { state: "done".into(), ..stored }]);
+        mark_unsent(&mut jobs, &[&alerts.new[0]]);
+        assert!(jobs[0].unsent.is_empty());
     }
 
     #[test]
@@ -221,6 +300,13 @@ mod tests {
         job.state = "done".into();
         job.spec.remove("output");
         assert!(output_download(&job).is_none());
+    }
+
+    #[test]
+    fn notification_text_is_never_read_as_options() {
+        let job = Job { name: "-x".into(), state: "stalled".into(), detail: "--help".into(), ..Job::default() };
+        let args = notify_args(&job);
+        assert_eq!(args[args.len() - 3..], ["--", "-x has stalled", "--help"]);
     }
 
     #[test]
