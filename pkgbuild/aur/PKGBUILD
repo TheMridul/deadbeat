@@ -1,7 +1,7 @@
 # Maintainer: TheMridul <238811143+TheMridul@users.noreply.github.com>
 # AUR copy: builds the tagged release. ../PKGBUILD builds the working tree.
 pkgname=deadbeat
-pkgver=0.2.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Catches your deadbeat jobs: a notification when a long job stalls, finishes or fails'
 arch=('x86_64' 'aarch64')
@@ -14,7 +14,7 @@ optdepends=('aws-cli-v2: watch EC2 instances and hosts behind SSM'
 makedepends=('cargo')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('9449109f0f4b2386831e93969c54e13a22d2362c2b23edc97422aa9be975f552')
+sha256sums=('30759219f12d6cf73c1bb145ef18c8f1e772f300fff08bdbf514a6bc8220b73e')
 
 prepare() {
   cd "$pkgname-$pkgver"
