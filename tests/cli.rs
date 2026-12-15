@@ -60,6 +60,51 @@ fn bad_input_fails_with_a_message() {
     assert_eq!(err.trim(), "deadbeat: no job ffffff");
 }
 
+fn run_until_finished(state: &Path, command: &[&str]) -> Value {
+    let mut args = vec!["run", "--json", "--"];
+    args.extend_from_slice(command);
+    let (ok, _, err) = deadbeat(state, &args);
+    assert!(ok, "{err}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, jobs, _) = deadbeat(state, &["check", "--json"]);
+        let job = jobs.as_array().unwrap().last().unwrap().clone();
+        if job["state"] != "running" || Instant::now() > deadline {
+            return job;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn shell_builtins_still_leave_an_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = run_until_finished(dir.path(), &["exit", "3"]);
+    assert_eq!((&job["state"], &job["detail"]), (&Value::from("failed"), &Value::from("Exit code 3")));
+    let job = run_until_finished(dir.path(), &["exec", "true"]);
+    assert_eq!(job["state"], "done");
+}
+
+#[test]
+fn a_command_that_cannot_be_recorded_is_never_started() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let odd = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir(&odd).unwrap();
+    let state = dir.path().join("state");
+    let output = Command::new(env!("CARGO_BIN_EXE_deadbeat"))
+        .args(["run", "--", "touch", "started"])
+        .current_dir(&odd)
+        .env("DEADBEAT_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is not UTF-8"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!odd.join("started").exists());
+    assert_eq!(std::fs::read_dir(state.join("logs")).unwrap().count(), 0);
+}
+
 #[test]
 fn a_damaged_jobs_file_is_reported_and_kept() {
     let dir = tempfile::tempdir().unwrap();

@@ -246,18 +246,23 @@ fn run(o: &Options) -> Result<(), String> {
 
 /// Starts `command` in `cwd` in the background and adds it as a local job.
 pub fn start(store: &Store, name: &str, command: &[String], cwd: &Path, stall: i64) -> Result<Job, String> {
-    store.update(|_| ())?; // creates the directories
-
-    let id = store::new_id();
+    // Also creates the directories.
+    let id = store.update(|jobs| unused_id(jobs, &store.log_dir(), store::new_id))?;
     let log = store.log_dir().join(format!("{id}.log"));
     let exit = store.log_dir().join(format!("{id}.exit"));
+    // Everything that can fail is settled before the command starts, so a
+    // failure never leaves it running unwatched.
+    let utf8 = |path: &Path| path.to_str().map(str::to_string).ok_or(format!("{} is not UTF-8", path.display()));
+    let (cwd_text, log_text, exit_text) = (utf8(cwd)?, utf8(&log)?, utf8(&exit)?);
 
     // A small shell owns the command so its exit code lands in a file, which
     // is how a later `deadbeat check` tells done from failed. Its own session
     // keeps it alive when the terminal or agent that started it goes away.
     let mut shell = Command::new("sh");
     shell
-        .args(["-c", r#"log=$1 exitf=$2; shift 2; "$@" >"$log" 2>&1 </dev/null; echo $? >"$exitf""#, "deadbeat-run"])
+        // The subshell keeps a builtin such as exit or exec from ending this
+        // shell before it writes the exit code.
+        .args(["-c", r#"log=$1 exitf=$2; shift 2; ("$@") >"$log" 2>&1 </dev/null; echo $? >"$exitf""#, "deadbeat-run"])
         .arg(&log)
         .arg(&exit)
         .args(command)
@@ -282,20 +287,40 @@ pub fn start(store: &Store, name: &str, command: &[String], cwd: &Path, stall: i
         kind: "local".into(),
         spec: spec(json!({
             "command": display_command(command),
-            "cwd": cwd,
+            "cwd": cwd_text,
             "pid": pid,
             "ticks": probe::start_ticks(pid),
-            "log": log,
-            "exit": exit,
+            "log": log_text,
+            "exit": exit_text,
         })),
         created: started,
         stall_minutes: stall,
         state: "running".into(),
         activity: started,
+        suspend_seen: probe::asleep(),
         ..Job::default()
     };
-    store.update(|jobs| jobs.push(job.clone()))?;
+    if let Err(message) = store.update(|jobs| jobs.push(job.clone())) {
+        // Unwatched, nobody would hear about it; stop it rather than leave it.
+        // SAFETY: kill has no memory effects; -pid is the job's own session.
+        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
+        return Err(message);
+    }
     Ok(job)
+}
+
+/// An id no job has, and whose log and exit files do not exist: a removed
+/// job's exit file left in place would otherwise be read as the new job's.
+fn unused_id(jobs: &[Job], logs: &Path, mut next: impl FnMut() -> String) -> String {
+    loop {
+        let id = next();
+        let taken = jobs.iter().any(|job| job.id == id)
+            || logs.join(format!("{id}.log")).exists()
+            || logs.join(format!("{id}.exit")).exists();
+        if !taken {
+            return id;
+        }
+    }
 }
 
 fn check(o: &Options) -> Result<(), String> {
@@ -407,5 +432,14 @@ mod tests {
     #[test]
     fn commands_are_quoted_only_where_needed() {
         assert_eq!(display_command(&strings(&["python3", "train.py", "--lr", "a b"])), "python3 train.py --lr 'a b'");
+    }
+
+    #[test]
+    fn a_new_id_skips_ones_in_use_or_with_leftover_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("bbbbbb.exit"), "0\n").unwrap();
+        let jobs = [Job { id: "aaaaaa".into(), ..Job::default() }];
+        let mut candidates = ["aaaaaa", "bbbbbb", "cccccc"].into_iter().map(String::from);
+        assert_eq!(unused_id(&jobs, dir.path(), || candidates.next().unwrap()), "cccccc");
     }
 }

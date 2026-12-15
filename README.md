@@ -30,7 +30,8 @@ It's two parts in one repository:
 
 `deadbeat run` starts the command in its own session, so it survives the
 terminal or agent that started it, and records the exit code beside its log
-in `~/.local/state/deadbeat/logs/`. Remote checks use your own `ssh`, `aws`,
+in `~/.local/state/deadbeat/logs/`. Time the machine spends suspended does not count
+towards a local job's stall, since the job is frozen too. Remote checks use your own `ssh`, `aws`,
 `gh` and `kaggle`, each with a 60-second limit.
 
 An EC2 instance that terminates stays `ended` after AWS forgets it, about an
