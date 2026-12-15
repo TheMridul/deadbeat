@@ -105,7 +105,8 @@ fn kaggle_error(out: &[u8], err: &[u8], code: i32) -> String {
 }
 
 /// The kernel's start time of a process, so a reused PID is not mistaken for
-/// the job. Empty when the process is gone.
+/// the job. Empty when the process is gone, or has exited and waits as a
+/// zombie for a parent to reap it.
 pub fn start_ticks(pid: i64) -> String {
     if pid <= 0 {
         return String::new();
@@ -116,10 +117,11 @@ pub fn start_ticks(pid: i64) -> String {
     // The command name is in parentheses and may hold spaces, so count fields
     // from the last ')'. Start time is field 22, the 20th after it.
     let Some(close) = stat.rfind(')') else { return String::new() };
-    stat.get(close + 2..)
-        .and_then(|rest| rest.split(' ').nth(19))
-        .unwrap_or("")
-        .to_string()
+    let fields: Vec<&str> = stat.get(close + 2..).unwrap_or("").split(' ').collect();
+    if matches!(fields.first(), Some(&"Z") | Some(&"X")) {
+        return String::new();
+    }
+    fields.get(19).unwrap_or(&"").to_string()
 }
 
 /// The command that checks a remote job. None for a local job.
@@ -327,13 +329,22 @@ pub fn mtime(path: impl AsRef<Path>) -> Option<i64> {
     Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64)
 }
 
+fn exit_code(path: &str) -> Option<i32> {
+    fs::read_to_string(path).ok().and_then(|text| text.trim().parse().ok())
+}
+
 pub fn evaluate_local(job: &mut Job, now: i64) {
     job.checked = now;
     let log = job.text("log").to_string();
     let exit_path = job.text("exit").to_string();
     job.detail = last_line(&tail(&log, 4096));
 
-    if let Some(code) = fs::read_to_string(&exit_path).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
+    let ticks = job.text("ticks").to_string();
+    let alive = !ticks.is_empty() && start_ticks(job.number("pid")) == ticks;
+    // Read after the liveness test: the wrapper writes the code and then
+    // exits, so a code read first could be missing for a job that finished
+    // between the two reads.
+    if let Some(code) = exit_code(&exit_path) {
         job.activity = mtime(&exit_path).unwrap_or(now);
         if code == 0 {
             job.state = "done".into();
@@ -348,8 +359,7 @@ pub fn evaluate_local(job: &mut Job, now: i64) {
         return;
     }
 
-    let ticks = job.text("ticks");
-    if !ticks.is_empty() && start_ticks(job.number("pid")) == ticks {
+    if alive {
         let activity = mtime(&log).unwrap_or(job.created);
         mark_activity(job, activity, now);
         return;
@@ -424,6 +434,27 @@ mod tests {
         job.spec.insert("ticks".into(), json!("1"));
         evaluate_local(&mut job, now());
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Stopped without an exit code"));
+    }
+
+    #[test]
+    fn an_exited_process_waiting_to_be_reaped_is_not_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = local(dir.path());
+        let mut child = std::process::Command::new("sleep").arg("0.2").spawn().unwrap();
+        let pid = child.id() as i64;
+        let ticks = start_ticks(pid);
+        assert!(!ticks.is_empty());
+        job.spec.insert("pid".into(), json!(pid));
+        job.spec.insert("ticks".into(), json!(ticks));
+        // Not reaped yet, so it lingers in /proc as a zombie.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().contains(") Z ") {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        evaluate_local(&mut job, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Stopped without an exit code"));
+        child.wait().unwrap();
     }
 
     #[test]
