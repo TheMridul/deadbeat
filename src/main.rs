@@ -56,6 +56,7 @@ struct Options {
     /// everything after --
     command: Vec<String>,
     json: bool,
+    help: bool,
 }
 
 impl Options {
@@ -84,6 +85,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
             break;
         } else if arg == "--json" {
             o.json = true;
+        } else if arg == "--help" || arg == "-h" {
+            o.help = true;
+        } else if arg == "--version" {
+            o.positional.insert(0, "version".into());
         } else if VALUED.contains(&arg) {
             let value = args.get(i + 1).ok_or(format!("{arg} needs a value"))?;
             o.values.insert(arg[2..].to_string(), value.clone());
@@ -213,7 +218,9 @@ fn kaggle_cli(given: Option<&str>) -> Result<PathBuf, String> {
             .find(|path| path.is_file()),
     };
     match found {
-        Some(path) if path.is_file() => Ok(path),
+        // A relative PATH entry such as . gives a relative path, which the
+        // timer would resolve against its own directory.
+        Some(path) if path.is_file() => absolute(&path.to_string_lossy()),
         Some(path) => Err(format!("no kaggle CLI at {}", path.display())),
         None => Err("cannot find the kaggle CLI; pass --kaggle PATH".into()),
     }
@@ -366,11 +373,11 @@ fn install_skill(o: &Options) -> Result<(), String> {
 }
 
 fn dispatch(args: &[String]) -> Result<(), String> {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    let o = parse(args)?;
+    if o.help {
         print!("{USAGE}");
         return Ok(());
     }
-    let o = parse(args)?;
     match o.positional.first().map(String::as_str) {
         None => {
             eprint!("{USAGE}");
@@ -380,8 +387,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             print!("{USAGE}");
             Ok(())
         }
-        Some("version" | "--version") => {
-            println!("deadbeat {}", env!("CARGO_PKG_VERSION"));
+        Some("version") => {
+            let version = env!("CARGO_PKG_VERSION");
+            if o.json {
+                print_json(&json!({"version": version}));
+            } else {
+                println!("deadbeat {version}");
+            }
             Ok(())
         }
         Some("run") => run(&o),
@@ -427,6 +439,15 @@ mod tests {
         assert_eq!(o.command, ["echo", "--name"]);
         assert!(parse(&strings(&["--bogus"])).is_err());
         assert!(parse(&strings(&["add", "--name"])).is_err());
+    }
+
+    #[test]
+    fn help_after_the_double_dash_belongs_to_the_command() {
+        let o = parse(&strings(&["run", "--json", "--", "ls", "-h", "--help"])).unwrap();
+        assert!(!o.help);
+        assert_eq!(o.command, ["ls", "-h", "--help"]);
+        assert!(parse(&strings(&["run", "-h"])).unwrap().help);
+        assert_eq!(parse(&strings(&["--version"])).unwrap().positional, ["version"]);
     }
 
     #[test]
