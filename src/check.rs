@@ -31,8 +31,10 @@ pub fn probe_all(mut jobs: Vec<Job>, now: i64) -> Vec<Job> {
 fn run(command: probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
     // timeout(1) kills a hung ssh or API call and exits 124; nothing here may
     // prompt, because nobody is there to answer.
+    // --kill-after: a probe that ignores TERM would otherwise hold up the
+    // whole check, and every other job's notification with it.
     let output = Command::new("timeout")
-        .arg("60")
+        .args(["--kill-after=10", "60"])
         .arg(&command.program)
         .args(&command.args)
         // gh hangs on a locked keyring; with no D-Bus it reads hosts.yml.
@@ -62,6 +64,12 @@ pub fn merge(stored: &mut [Job], results: &[Job]) -> Vec<Job> {
     let mut to_notify = Vec::new();
     for job in stored.iter_mut() {
         let Some(result) = results.iter().find(|r| r.id == job.id) else { continue };
+        // A check that overlapped this one, say the panel's and the timer's,
+        // may have saved a newer result while this one's probes ran. Taking
+        // the older one would undo it, and announce the same change twice.
+        if result.checked < job.checked {
+            continue;
+        }
         job.state = result.state.clone();
         job.detail = result.detail.clone();
         if result.activity > 0 {
@@ -166,6 +174,21 @@ mod tests {
         let mut empty: Vec<Job> = Vec::new();
         assert_eq!(merge(&mut empty, &[result]).len(), 0);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn an_older_result_never_undoes_a_newer_one() {
+        let stored = Job { id: "a".into(), kind: "local".into(), state: "running".into(), checked: 100, ..Job::default() };
+        let mut jobs = vec![stored.clone()];
+        // A slow check probed at 100 and saw the job running; a quicker one
+        // probed at 130, saw it done, and saved first.
+        let older = Job { checked: 100, ..stored.clone() };
+        let newer = Job { state: "done".into(), checked: 130, ..stored };
+        assert_eq!(merge(&mut jobs, std::slice::from_ref(&newer)).len(), 1);
+        assert_eq!(merge(&mut jobs, &[older]).len(), 0);
+        assert_eq!((jobs[0].state.as_str(), jobs[0].notified.as_str()), ("done", "done"));
+        // So the next check does not announce it again.
+        assert_eq!(merge(&mut jobs, &[Job { checked: 400, ..newer }]).len(), 0);
     }
 
     #[test]
