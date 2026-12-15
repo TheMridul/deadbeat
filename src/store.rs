@@ -5,8 +5,10 @@
 //! an flock across the read and an atomic save.
 
 use std::collections::hash_map::RandomState;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -119,17 +121,34 @@ impl Store {
 
     /// The jobs as last saved. A missing or unreadable file is no jobs.
     pub fn load(&self) -> Vec<Job> {
-        fs::read(self.path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<File_>(&bytes).ok())
+        self.read().unwrap_or_default()
+    }
+
+    /// The jobs as last saved, or why they cannot be read. A missing file is
+    /// no jobs; a file that will not parse is an error, so nothing saves an
+    /// empty list over it.
+    pub fn read(&self) -> Result<Vec<Job>, String> {
+        let path = self.path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        serde_json::from_slice::<File_>(&bytes)
             .map(|file| file.jobs)
-            .unwrap_or_default()
+            .map_err(|e| format!("{} is damaged ({e}); fix or move it, then try again", path.display()))
     }
 
     /// Runs `change` on the stored jobs under the lock and saves the result.
     pub fn update<T>(&self, change: impl FnOnce(&mut Vec<Job>) -> T) -> Result<T, String> {
-        fs::create_dir_all(self.log_dir())
+        // Private to the user: commands, logs and exit codes can hold secrets.
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(self.log_dir())
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
+        fs::set_permissions(&self.dir, Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot protect {}: {e}", self.dir.display()))?;
         let lock_path = self.dir.join("jobs.lock");
         let lock = OpenOptions::new()
             .create(true)
@@ -138,7 +157,7 @@ impl Store {
             .open(&lock_path)
             .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
         acquire(&lock, &lock_path)?;
-        let mut jobs = self.load();
+        let mut jobs = self.read()?;
         let result = change(&mut jobs);
         self.save(&jobs)?;
         Ok(result)
@@ -221,6 +240,28 @@ mod tests {
         let jobs = Store::new(dir.path()).load();
         assert_eq!(jobs[0].stall_minutes, 180);
         assert_eq!(jobs[0].source(), "o/r@b");
+    }
+
+    #[test]
+    fn a_damaged_file_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        // One job with a field of the wrong type makes the whole file unparseable.
+        let damaged = r#"{"jobs": [{"id": "a", "name": "keep", "kind": "git", "created": 1.5}]}"#;
+        fs::write(store.path(), damaged).unwrap();
+        let err = store.update(|jobs| jobs.push(Job { id: "b".into(), ..Job::default() })).unwrap_err();
+        assert!(err.contains("is damaged"), "{err}");
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), damaged);
+        assert!(store.load().is_empty());
+    }
+
+    #[test]
+    fn the_state_directory_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("deadbeat"));
+        store.update(|_| ()).unwrap();
+        let mode = fs::metadata(dir.path().join("deadbeat")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

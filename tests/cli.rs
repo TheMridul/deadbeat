@@ -61,6 +61,19 @@ fn bad_input_fails_with_a_message() {
 }
 
 #[test]
+fn a_damaged_jobs_file_is_reported_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let damaged = r#"{"jobs": [{"id": "a", "name": "keep", "kind": "git", "checked": null}]}"#;
+    std::fs::write(dir.path().join("jobs.json"), damaged).unwrap();
+    for args in [&["list"][..], &["check"], &["add", "git", "--name", "x", "--repo", "o/r"]] {
+        let (ok, _, err) = deadbeat(dir.path(), args);
+        assert!(!ok, "{args:?} should fail");
+        assert!(err.contains("is damaged"), "{err}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.path().join("jobs.json")).unwrap(), damaged);
+}
+
+#[test]
 fn the_skill_installs_where_asked() {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_deadbeat"))

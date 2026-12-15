@@ -300,7 +300,7 @@ pub fn start(store: &Store, name: &str, command: &[String], cwd: &Path, stall: i
 
 fn check(o: &Options) -> Result<(), String> {
     let store = Store::open();
-    let results = check::probe_all(store.load(), now());
+    let results = check::probe_all(store.read()?, now());
     check::record(&store, &results)?;
     print_jobs(&store.load(), o.json);
     Ok(())
@@ -362,7 +362,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("run") => run(&o),
         Some("add") => add(&o),
         Some("list") => {
-            print_jobs(&Store::open().load(), o.json);
+            print_jobs(&Store::open().read()?, o.json);
             Ok(())
         }
         Some("check") => check(&o),
