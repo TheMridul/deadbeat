@@ -75,8 +75,15 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-pub fn error_text(err: &[u8], code: i32) -> String {
+/// Why a check failed, in one line. `aws` is whether AWS can be behind it
+/// (ec2, and ssh through SSM); gh and kaggle errors that mention an expired
+/// token are about their own sign-in.
+pub fn error_text(err: &[u8], code: i32, aws: bool) -> String {
     let text = String::from_utf8_lossy(err);
+    if !aws {
+        let line = last_line(err);
+        return if line.is_empty() { format!("Exited with code {code}") } else { line };
+    }
     // Hosts behind SSM and every aws call fail this way once `aws login` has
     // run out; say what to do rather than echo the CLI's noise.
     if text.to_lowercase().contains("expired") || text.contains("aws login") || text.contains("ExpiredToken") {
@@ -100,7 +107,7 @@ fn kaggle_error(out: &[u8], err: &[u8], code: i32) -> String {
     } else if text.contains("401 Client Error") || text.contains("Unauthorized") {
         "Kaggle refused the credentials; run kaggle auth login".into()
     } else {
-        error_text(if err.is_empty() { out } else { err }, code)
+        error_text(if err.is_empty() { out } else { err }, code, false)
     }
 }
 
@@ -187,7 +194,8 @@ fn parse_iso(text: &str) -> i64 {
 
 fn mark_activity(job: &mut Job, activity: i64, now: i64) {
     job.activity = activity;
-    let quiet = activity > 0 && now - activity > job.stall_minutes * 60;
+    // Saturating: a huge --stall means never, not an overflow.
+    let quiet = activity > 0 && now - activity > job.stall_minutes.saturating_mul(60);
     job.state = if quiet { "stalled" } else { "running" }.into();
 }
 
@@ -212,7 +220,11 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
     if code != 0 {
         // A failed check says nothing about the job itself, so keep its last
         // known activity and only report why the check failed.
-        let detail = if job.kind == "kaggle" { kaggle_error(out, err, code) } else { error_text(err, code) };
+        let detail = match job.kind.as_str() {
+            "kaggle" => kaggle_error(out, err, code),
+            "git" => error_text(err, code, false),
+            _ => error_text(err, code, true),
+        };
         return set(job, "unknown", detail);
     }
 
@@ -282,8 +294,10 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
                 _ => ("unknown", format!("Unexpected Kaggle status {status}")),
             };
             // Kaggle gives no sign of life while a kernel runs, so activity is
-            // when it was added, then when it finished.
-            if state != "running" && state != "unknown" && job.state != state {
+            // when it was added, then when it finished. notified, not the
+            // last state, says whether this ending was already seen: a failed
+            // check in between leaves the last state unknown.
+            if state != "running" && state != "unknown" && job.state != state && job.notified != state {
                 job.activity = now;
             }
             set(job, state, detail);
@@ -556,6 +570,40 @@ mod tests {
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Cancelled"));
         evaluate(&mut job, 0, b"Warning: a newer version is out\n", b"", 8000);
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "Unexpected reply from Kaggle"));
+    }
+
+    #[test]
+    fn a_failed_check_does_not_move_when_a_kernel_finished() {
+        let mut job = job("kaggle", json!({"kernel": "me/train", "cli": "/opt/kaggle"}));
+        evaluate(&mut job, 0, b"me/train has status \"KernelWorkerStatus.COMPLETE\"\n", b"", 6000);
+        assert_eq!(job.activity, 6000);
+        job.notified = "done".into(); // what merge saves
+        evaluate(&mut job, 1, b"", b"Connection reset", 7000);
+        assert_eq!(job.state, "unknown");
+        evaluate(&mut job, 0, b"me/train has status \"KernelWorkerStatus.COMPLETE\"\n", b"", 8000);
+        assert_eq!((job.state.as_str(), job.activity), ("done", 6000));
+    }
+
+    #[test]
+    fn only_aws_jobs_get_aws_advice() {
+        let expired = b"error: your token has expired\n";
+        let mut git = job("git", json!({"repo": "o/r", "branch": "b"}));
+        evaluate(&mut git, 1, b"", expired, 1);
+        assert_eq!(git.detail, "error: your token has expired");
+        let mut kaggle = job("kaggle", json!({"kernel": "me/k", "cli": "kaggle"}));
+        evaluate(&mut kaggle, 1, b"", expired, 1);
+        assert_eq!(kaggle.detail, "error: your token has expired");
+        let mut ssh = ssh();
+        evaluate(&mut ssh, 255, b"", b"Your session has expired. Please reauthenticate using 'aws login'.\n", 1);
+        assert_eq!(ssh.detail, "AWS session ended; run aws login");
+    }
+
+    #[test]
+    fn a_huge_stall_threshold_means_never() {
+        let mut job = job("git", json!({"repo": "o/r", "branch": "b"}));
+        job.stall_minutes = i64::MAX;
+        evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tx\n", b"", parse_iso("2030-01-01T00:00:00Z"));
+        assert_eq!(job.state, "running");
     }
 
     #[test]
