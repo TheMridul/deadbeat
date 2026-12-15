@@ -35,6 +35,9 @@ pub struct Job {
     pub checked: i64,
     /// the state a notification last went out for
     pub notified: String,
+    /// the state whose notification notify-send failed to show, tried again
+    /// at each check while the job stays in that state
+    pub unsent: String,
 }
 
 impl Default for Job {
@@ -51,6 +54,7 @@ impl Default for Job {
             activity: 0,
             checked: 0,
             notified: String::new(),
+            unsent: String::new(),
         }
     }
 }
