@@ -230,11 +230,11 @@ mod tests {
         // probed at 130, saw it done, and saved first.
         let older = Job { checked: 100, ..stored.clone() };
         let newer = Job { state: "done".into(), checked: 130, ..stored };
-        assert_eq!(merge(&mut jobs, std::slice::from_ref(&newer)).len(), 1);
-        assert_eq!(merge(&mut jobs, &[older]).len(), 0);
+        assert_eq!(merge(&mut jobs, std::slice::from_ref(&newer)).new.len(), 1);
+        assert_eq!(merge(&mut jobs, &[older]).new.len(), 0);
         assert_eq!((jobs[0].state.as_str(), jobs[0].notified.as_str()), ("done", "done"));
         // So the next check does not announce it again.
-        assert_eq!(merge(&mut jobs, &[Job { checked: 400, ..newer }]).len(), 0);
+        assert_eq!(merge(&mut jobs, &[Job { checked: 400, ..newer }]).new.len(), 0);
     }
 
     #[test]
