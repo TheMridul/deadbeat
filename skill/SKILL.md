@@ -20,10 +20,13 @@ code. `--stall` is how many minutes of silent log mean stuck (default 20).
 
 ## Watching something already running
 
-    deadbeat add ssh --name "labels export" --host build-box --log ~/job.log --pid 4242
+    deadbeat add ssh --name "labels export" --host build-box --log '~/job.log' --pid 4242
     deadbeat add ec2 --name "loop box" --instance i-0123456789abcdef0 --region us-east-1
     deadbeat add git --name "agent loop" --repo OWNER/REPO --branch agent-loop --stall 240
     deadbeat add kaggle --name "T4 training" --kernel OWNER/SLUG --output kaggle_out/train
+
+Quote a remote `~/` path, as above, so your shell leaves it for the remote
+host to expand.
 
 A git job is stalled when the branch gets no new commit for `--stall` minutes
 (default 180), which suits loops that push once per iteration.

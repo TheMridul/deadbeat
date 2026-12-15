@@ -15,6 +15,10 @@ use serde_json::Value;
 
 use crate::store::Job;
 
+/// The ssh probe prints this before its answer, so anything a login script
+/// prints first is skipped rather than read as the answer.
+const SSH_MARKER: &str = "@deadbeat";
+
 pub struct Command {
     pub program: String,
     pub args: Vec<String>,
@@ -128,22 +132,26 @@ pub fn command(job: &Job) -> Option<Command> {
     match job.kind.as_str() {
         "ssh" => {
             let pid = job.number("pid");
+            // kill -0 also fails for a live process of another user (one run
+            // under sudo), so /proc has the last word where there is one.
             let pid_check = if pid > 0 {
-                format!("if kill -0 {pid} 2>/dev/null; then echo alive; else echo dead; fi")
+                format!("if kill -0 {pid} 2>/dev/null || [ -d /proc/{pid} ]; then echo alive; else echo dead; fi")
             } else {
                 "echo -".into()
             };
-            // One line each: the remote clock, the log's mtime (-1 when
-            // missing), whether the process lives, then the log's last lines.
+            // After the marker, one line each: the remote clock, the log's
+            // mtime (-1 when missing; -L so a latest.log symlink gives its
+            // target's), whether the process lives, then the log's last lines.
             let script = format!(
-                "f={}; date +%s; if [ -e \"$f\" ]; then stat -c %Y \"$f\"; else echo -1; fi; {pid_check}; \
-                 [ -e \"$f\" ] && tail -n 3 \"$f\"; true",
+                "f={}; echo {SSH_MARKER}; date +%s; if [ -e \"$f\" ]; then stat -L -c %Y \"$f\"; else echo -1; fi; \
+                 {pid_check}; [ -e \"$f\" ] && tail -n 3 \"$f\"; true",
                 remote_path(job.text("log"))
             );
             // No shared connection: with ControlPersist the proxy runs in a
             // background master, and an SSM host's "session has expired"
             // error from aws never reaches us, leaving only "Connection closed".
-            let mut args = owned(&["-o", "BatchMode=yes", "-o", "ConnectTimeout=30"]);
+            // -- so a host such as -oProxyCommand=... is never read as an option.
+            let mut args = owned(&["-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "--"]);
             args.push(job.text("host").into());
             args.push(script);
             Some(Command { program: "ssh".into(), args })
@@ -219,21 +227,29 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
     match job.kind.as_str() {
         "ssh" => {
             let text = String::from_utf8_lossy(out);
-            let lines: Vec<&str> = text.split('\n').collect();
+            let lines: Vec<&str> = text.split('\n').skip_while(|line| line.trim() != SSH_MARKER).skip(1).collect();
             let host = job.text("host").to_string();
-            if lines.len() < 3 {
+            let number = |index: usize| lines.get(index).and_then(|line| line.trim().parse::<i64>().ok());
+            let process = lines.get(2).map(|line| line.trim()).unwrap_or("");
+            let (Some(remote_now), Some(mtime)) = (number(0), number(1)) else {
+                return set(job, "unknown", format!("Unexpected reply from {host}"));
+            };
+            if !["alive", "dead", "-"].contains(&process) {
                 return set(job, "unknown", format!("Unexpected reply from {host}"));
             }
-            let remote_now: i64 = lines[0].trim().parse().unwrap_or(0);
-            let mtime: i64 = lines[1].trim().parse().unwrap_or(-1);
             if mtime < 0 {
+                // A script that exits before writing its log, or removes it on
+                // the way out, has still ended.
+                if process == "dead" {
+                    return set(job, "ended", "Process ended; no log");
+                }
                 return set(job, "unknown", format!("Log not found on {host}"));
             }
             job.detail = last_line(lines[3..].join("\n").as_bytes());
             // Measure the log's age on the remote clock, then place it on
             // ours, so a skewed remote clock does not look like a stall.
             let activity = now - (remote_now - mtime);
-            if lines[2].trim() == "dead" {
+            if process == "dead" {
                 job.activity = activity;
                 job.state = "ended".into();
                 if job.detail.is_empty() {
@@ -430,19 +446,51 @@ mod tests {
     fn ssh_reply_is_measured_on_the_remote_clock() {
         let mut job = ssh();
         // The remote clock is far behind ours; the log is 10 minutes old there.
-        evaluate(&mut job, 0, b"1000\n400\nalive\nepoch 3 loss 0.21\n", b"", 5000);
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n400\nalive\nepoch 3 loss 0.21\n", b"", 5000);
         assert_eq!((job.state.as_str(), job.activity), ("running", 4400));
         assert_eq!(job.detail, "epoch 3 loss 0.21");
 
         job.stall_minutes = 5;
-        evaluate(&mut job, 0, b"1000\n400\nalive\n", b"", 5000);
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n400\nalive\n", b"", 5000);
         assert_eq!(job.state, "stalled");
 
-        evaluate(&mut job, 0, b"1000\n990\ndead\ndone\n", b"", 5000);
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n990\ndead\ndone\n", b"", 5000);
         assert_eq!(job.state, "ended");
 
-        evaluate(&mut job, 0, b"1000\n-1\n-\n", b"", 5000);
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n-1\n-\n", b"", 5000);
         assert_eq!(job.state, "unknown");
+    }
+
+    #[test]
+    fn ssh_login_noise_is_skipped_and_a_garbled_reply_is_unknown() {
+        let mut job = ssh();
+        job.stall_minutes = 5;
+        // A .bashrc that prints a banner on every connection.
+        evaluate(&mut job, 0, b"Welcome to box\n@deadbeat\n1000\n400\nalive\n", b"", 5000);
+        assert_eq!(job.state, "stalled");
+        // Without the marker the lines cannot be trusted. Before, the banner
+        // was read as a clock of 0 and the log looked fresh forever.
+        evaluate(&mut job, 0, b"Welcome to box\n1000\n400\nalive\n", b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "Unexpected reply from box"));
+        evaluate(&mut job, 0, b"@deadbeat\nsoon\n400\nalive\n", b"", 5000);
+        assert_eq!(job.state, "unknown");
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n400\nmaybe\n", b"", 5000);
+        assert_eq!(job.state, "unknown");
+    }
+
+    #[test]
+    fn a_dead_process_without_a_log_has_ended() {
+        let mut job = ssh();
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n-1\ndead\n", b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("ended", "Process ended; no log"));
+    }
+
+    #[test]
+    fn ssh_hosts_are_never_options() {
+        let job = job("ssh", json!({"host": "-oProxyCommand=evil", "log": "x"}));
+        let args = command(&job).unwrap().args;
+        let dashes = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[dashes + 1], "-oProxyCommand=evil");
     }
 
     #[test]
@@ -471,6 +519,30 @@ mod tests {
             .unwrap();
         evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "loss 0.4"));
+    }
+
+    #[test]
+    fn ssh_script_follows_a_symlinked_log_and_sees_other_users_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("run-7.log");
+        fs::write(&target, "step 9\n").unwrap();
+        let link = dir.path().join("latest.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // The link itself is old; the log it points at was just written.
+        let old = libc::timespec { tv_sec: 1_000_000, tv_nsec: 0 };
+        let path = std::ffi::CString::new(link.to_str().unwrap()).unwrap();
+        // SAFETY: valid path and times; AT_SYMLINK_NOFOLLOW touches the link only.
+        assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), [old, old].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) }, 0);
+        // PID 1 belongs to root, so kill -0 fails with EPERM for anyone else.
+        let mut job = job("ssh", json!({"host": "box", "log": "~/latest.log", "pid": 1}));
+        let command = command(&job).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", command.args.last().unwrap()])
+            .env("HOME", dir.path())
+            .output()
+            .unwrap();
+        evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"));
     }
 
     #[test]
