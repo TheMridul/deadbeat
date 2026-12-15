@@ -33,6 +33,12 @@ pub struct Job {
     /// last sign of life, in epoch seconds
     pub activity: i64,
     pub checked: i64,
+    /// local jobs: seconds the machine has been suspended since `activity`,
+    /// which do not count towards a stall
+    pub suspended: i64,
+    /// local jobs: the machine's total suspended time at the last check, or
+    /// -1 before the first
+    pub suspend_seen: i64,
     /// the state a notification last went out for
     pub notified: String,
 }
@@ -50,6 +56,8 @@ impl Default for Job {
             detail: String::new(),
             activity: 0,
             checked: 0,
+            suspended: 0,
+            suspend_seen: -1,
             notified: String::new(),
         }
     }

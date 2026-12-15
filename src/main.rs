@@ -297,6 +297,7 @@ pub fn start(store: &Store, name: &str, command: &[String], cwd: &Path, stall: i
         stall_minutes: stall,
         state: "running".into(),
         activity: started,
+        suspend_seen: probe::asleep(),
         ..Job::default()
     };
     if let Err(message) = store.update(|jobs| jobs.push(job.clone())) {
