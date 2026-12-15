@@ -137,3 +137,11 @@ fn a_kaggle_kernel_that_completes_fetches_its_output() {
     let (_, jobs, _) = deadbeat(&state, &["check", "--json"]);
     assert_eq!(jobs.as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn the_timer_leaves_jobs_that_a_check_starts_running() {
+    // With systemd's default KillMode, a Kaggle download that the timer's
+    // check starts dies when the check exits, and is reported as failed.
+    let unit = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/pkgbuild/deadbeat.service")).unwrap();
+    assert!(unit.lines().any(|line| line.trim() == "KillMode=process"), "{unit}");
+}
