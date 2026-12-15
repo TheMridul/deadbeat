@@ -333,7 +333,39 @@ fn exit_code(path: &str) -> Option<i32> {
     fs::read_to_string(path).ok().and_then(|text| text.trim().parse().ok())
 }
 
+/// Seconds this machine has spent suspended since it booted: the boot-time
+/// clock counts suspend and the monotonic one does not.
+pub fn asleep() -> i64 {
+    let read = |clock| {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime only writes the timespec it is given.
+        unsafe { libc::clock_gettime(clock, &mut time) };
+        time.tv_sec
+    };
+    (read(libc::CLOCK_BOOTTIME) - read(libc::CLOCK_MONOTONIC)).max(0)
+}
+
+/// How long the machine has been suspended since the job's log was last
+/// written. A local job is frozen while the machine sleeps, so that time is
+/// not silence: without this, the first check after resume could call any
+/// job stalled whose log is older than the stall time.
+fn track_suspend(job: &mut Job, activity: i64, now: i64, asleep: i64) {
+    let slept = if job.suspend_seen < 0 { 0 } else { (asleep - job.suspend_seen).max(0) };
+    job.suspend_seen = asleep;
+    if activity > job.activity {
+        // The log was written some time since the last check, and only the
+        // part of this check's sleep after that write can count.
+        job.suspended = slept.min((now - activity).max(0));
+    } else {
+        job.suspended += slept;
+    }
+}
+
 pub fn evaluate_local(job: &mut Job, now: i64) {
+    check_local(job, now, asleep());
+}
+
+fn check_local(job: &mut Job, now: i64, asleep: i64) {
     job.checked = now;
     let log = job.text("log").to_string();
     let exit_path = job.text("exit").to_string();
@@ -361,7 +393,8 @@ pub fn evaluate_local(job: &mut Job, now: i64) {
 
     if alive {
         let activity = mtime(&log).unwrap_or(job.created);
-        mark_activity(job, activity, now);
+        track_suspend(job, activity, now, asleep);
+        mark_activity(job, activity, now - job.suspended);
         return;
     }
     // The wrapper shell writes the exit code, so its absence means the job
@@ -424,6 +457,63 @@ mod tests {
         File::options().write(true).open(&log).unwrap().set_modified(old).unwrap();
         evaluate_local(&mut job, now());
         assert_eq!(job.state, "stalled");
+    }
+
+    #[test]
+    fn time_spent_suspended_is_not_a_stall() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = local(dir.path());
+        let pid = std::process::id() as i64;
+        job.spec.insert("pid".into(), json!(pid));
+        job.spec.insert("ticks".into(), json!(start_ticks(pid)));
+        let log = dir.path().join("job.log");
+        let write = |at: i64, text: &str| {
+            fs::write(&log, text).unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(at as u64);
+            File::options().write(true).open(&log).unwrap().set_modified(time).unwrap();
+        };
+        let (hour, minute) = (3600, 60);
+        let wrote = 1_800_000_000;
+        write(wrote, "epoch 4\n");
+        let at = |minutes: i64| wrote + minutes * minute;
+
+        // Checked a minute after the write, then the lid closes for 2 h.
+        check_local(&mut job, at(1), 0);
+        assert_eq!(job.state, "running");
+        // Resumed: 2 h 4 min since the write, but only 4 min awake.
+        check_local(&mut job, at(124), 2 * hour);
+        assert_eq!((job.state.as_str(), job.suspended), ("running", 2 * hour));
+        // Still quiet 20 awake minutes after the write: now it is a stall.
+        check_local(&mut job, at(141), 2 * hour);
+        assert_eq!(job.state, "stalled");
+
+        // A write just before the check that follows a sleep: the sleep came
+        // before it, so at most the minute since the write is forgiven.
+        let wrote = at(400);
+        write(wrote, "epoch 5\n");
+        check_local(&mut job, wrote + minute, 5 * hour);
+        assert_eq!((job.state.as_str(), job.suspended), ("running", minute));
+        check_local(&mut job, wrote + 22 * minute, 5 * hour);
+        assert_eq!(job.state, "stalled");
+    }
+
+    #[test]
+    fn a_job_from_before_suspend_tracking_starts_counting_at_its_first_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = local(dir.path());
+        let pid = std::process::id() as i64;
+        job.spec.insert("pid".into(), json!(pid));
+        job.spec.insert("ticks".into(), json!(start_ticks(pid)));
+        fs::write(dir.path().join("job.log"), "x\n").unwrap();
+        // Long-suspended machine, job saved by an older deadbeat: the sleep
+        // before this check cannot be placed, so none of it is forgiven.
+        check_local(&mut job, now(), 9 * 3600);
+        assert_eq!((job.suspended, job.suspend_seen), (0, 9 * 3600));
+    }
+
+    #[test]
+    fn the_suspend_clock_reads() {
+        assert!(asleep() >= 0);
     }
 
     #[test]

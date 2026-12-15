@@ -64,6 +64,8 @@ pub fn merge(stored: &mut [Job], results: &[Job]) -> Vec<Job> {
         let Some(result) = results.iter().find(|r| r.id == job.id) else { continue };
         job.state = result.state.clone();
         job.detail = result.detail.clone();
+        job.suspended = result.suspended;
+        job.suspend_seen = result.suspend_seen;
         if result.activity > 0 {
             job.activity = result.activity;
         }
