@@ -50,6 +50,44 @@ fn a_run_job_goes_from_running_to_done_and_can_be_removed() {
 }
 
 #[test]
+fn a_command_that_takes_dash_h_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, job, err) = deadbeat(dir.path(), &["run", "--name", "sizes", "--json", "--", "echo", "-h"]);
+    assert!(ok, "{err}");
+    assert_eq!(job["source"], "echo -h");
+    let (_, jobs, _) = deadbeat(dir.path(), &["list", "--json"]);
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn version_answers_every_way_it_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, _, err) = deadbeat(dir.path(), &["--version"]);
+    assert!(ok, "{err}");
+    let (ok, version, _) = deadbeat(dir.path(), &["version", "--json"]);
+    assert!(ok);
+    assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn a_kaggle_cli_found_through_a_relative_path_is_saved_absolute() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("kaggle");
+    std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_deadbeat"))
+        .args(["add", "kaggle", "--name", "k", "--kernel", "me/k", "--json"])
+        .current_dir(dir.path())
+        .env("DEADBEAT_STATE_DIR", dir.path().join("state"))
+        .env("PATH", ".:/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let job: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(job["spec"]["cli"], cli.to_str().unwrap());
+}
+
+#[test]
 fn bad_input_fails_with_a_message() {
     let dir = tempfile::tempdir().unwrap();
     let (ok, _, err) = deadbeat(dir.path(), &["add", "git", "--name", "x", "--repo", "noslash"]);
