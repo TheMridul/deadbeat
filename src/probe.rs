@@ -1374,6 +1374,27 @@ mod tests {
     }
 
     #[test]
+    fn a_line_cut_inside_a_character_starts_at_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // One line longer than any check reads, moved a byte at a time so the
+        // cut lands on each byte of a character.
+        for before in 0..4 {
+            let line = format!("{}{}\n", "x".repeat(before), "😀".repeat(10_000));
+            for name in ["run.log", "job.log"] {
+                fs::write(dir.path().join(name), &line).unwrap();
+            }
+            let mut remote = ssh();
+            let output = through_login_shell("sh", &remote, dir.path()).unwrap();
+            evaluate(&mut remote, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+            assert_eq!(remote.detail, "😀".repeat(200), "remote, {before}");
+
+            let mut local = alive(dir.path());
+            evaluate_local(&mut local, now(), 0);
+            assert_eq!(local.detail, "😀".repeat(200), "local, {before}");
+        }
+    }
+
+    #[test]
     fn start_ticks_of_no_process_are_empty() {
         for pid in [0, -1, i64::MIN, 99_999_999, i64::MAX] {
             assert_eq!(start_ticks(pid), "", "{pid}");
