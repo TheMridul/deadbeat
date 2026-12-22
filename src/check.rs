@@ -12,21 +12,26 @@ const ALERTS: [&str; 4] = ["stalled", "done", "failed", "ended"];
 
 /// Probes every job: local ones directly, remote ones in parallel, each with
 /// a 60-second limit. Returns the jobs with their new states.
-pub fn probe_all(mut jobs: Vec<Job>, clock: &impl Clock) -> Vec<Job> {
-    let handles: Vec<_> = jobs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, job)| probe::command(job).map(|command| (index, command)))
-        .map(|(index, command)| (index, thread::spawn(move || run(command))))
-        .collect();
-    let (now, asleep) = (clock.now(), clock.asleep());
-    for job in jobs.iter_mut().filter(|job| job.kind == "local") {
-        probe::evaluate_local(job, now, asleep);
-    }
-    for (index, handle) in handles {
-        let (code, out, err) = handle.join().unwrap_or((255, Vec::new(), b"probe crashed".to_vec()));
-        probe::evaluate(&mut jobs[index], code, &out, &err, clock.now());
-    }
+pub fn probe_all(mut jobs: Vec<Job>, clock: &(impl Clock + Sync)) -> Vec<Job> {
+    thread::scope(|scope| {
+        // Each answer is dated as it arrives, not once the slower ones before
+        // it are in: merge() goes by these times to tell which check is newer.
+        let handles: Vec<_> = jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, job)| probe::command(job).map(|command| (index, command)))
+            .map(|(index, command)| (index, scope.spawn(move || (run(command), clock.now()))))
+            .collect();
+        let (now, asleep) = (clock.now(), clock.asleep());
+        for job in jobs.iter_mut().filter(|job| job.kind == "local") {
+            probe::evaluate_local(job, now, asleep);
+        }
+        for (index, handle) in handles {
+            let ((code, out, err), answered) =
+                handle.join().unwrap_or_else(|_| ((255, Vec::new(), b"probe crashed".to_vec()), clock.now()));
+            probe::evaluate(&mut jobs[index], code, &out, &err, answered);
+        }
+    });
     jobs
 }
 
