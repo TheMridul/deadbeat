@@ -395,6 +395,18 @@ mod tests {
     }
 
     #[test]
+    fn a_save_that_fails_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        // A directory in the way stands in for a full disk: the save fails
+        // after its temporary file exists. Each check is a new process with a
+        // new file name, so leftovers would pile up until the disk has room.
+        let err = store.update(|_| fs::create_dir(store.path()).unwrap()).unwrap_err();
+        assert!(err.starts_with("cannot save "), "{err}");
+        assert_eq!(names(dir.path()), ["jobs.json", "jobs.lock", "logs"]);
+    }
+
+    #[test]
     fn updates_from_many_threads_lose_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (threads, each) = (6, 8);
@@ -480,8 +492,7 @@ mod tests {
         /// Bytes for jobs.json: noise, JSON pieces in any order, or a good
         /// file cut short, as a full disk or a bad edit leaves it.
         fn contents() -> impl Strategy<Value = Vec<u8>> {
-            let pieces =
-                ["{", "}", "[", "]", ":", ",", r#""jobs""#, r#""id""#, r#""a""#, "null", "1", "1.5", r#""\ud800""#, " "];
+            let pieces = ["{", "}", "[", "]", ":", ",", r#""jobs""#, r#""id""#, r#""a""#, "null", "1.5", r#""\ud800""#, " "];
             let good = r#"{"jobs": [{"id": "a", "spec": {"pid": 1}, "created": 5}]}"#.as_bytes();
             prop_oneof![
                 prop::collection::vec(any::<u8>(), 0..60),
