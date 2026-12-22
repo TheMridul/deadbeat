@@ -405,3 +405,10 @@ fn a_path_that_is_not_utf8_never_panics_or_is_saved_wrong() {
     assert!(installed["installed"].as_str().unwrap().ends_with("/deadbeat/SKILL.md"));
     assert!(odd.join("deadbeat/SKILL.md").exists());
 }
+
+#[test]
+fn a_run_with_an_empty_name_is_named_after_its_command() {
+    let sandbox = Sandbox::new();
+    let job = json_of(&mut sandbox.command(&["run", "--name", "", "--json", "--", "true"]));
+    assert_eq!(job["name"], "true");
+}
