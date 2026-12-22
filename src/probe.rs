@@ -868,4 +868,15 @@ mod tests {
         let job = job("git", json!({"repo": "o/r", "branch": "fix/#12-50%-slower"}));
         assert_eq!(command(&job).unwrap().args[1], "repos/o/r/commits/fix/%2312-50%25-slower");
     }
+
+    #[test]
+    fn a_commit_subject_keeps_its_backslashes() {
+        let mut job = job("git", json!({"repo": "o/r", "branch": "b"}));
+        // gh's @tsv doubles a backslash and spells out a tab or a CR; a
+        // message with Windows line endings ends its first line with one.
+        evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tMatch \\\\d+ in C:\\\\new\\r\n", b"", now());
+        assert_eq!(job.detail, r"Match \d+ in C:\new");
+        evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tAlign\\tthe table\n", b"", now());
+        assert_eq!(job.detail, "Align\tthe table");
+    }
 }
