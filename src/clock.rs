@@ -40,6 +40,21 @@ mod tests {
     }
 
     #[test]
+    fn the_suspend_clock_is_the_time_since_boot_less_the_time_awake() {
+        let read = |clock| {
+            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: clock_gettime only writes the timespec it is given.
+            assert_eq!(unsafe { libc::clock_gettime(clock, &raw mut time) }, 0);
+            time.tv_sec
+        };
+        let (awake, asleep) = (read(libc::CLOCK_MONOTONIC), System.asleep());
+        let since_boot = read(libc::CLOCK_BOOTTIME);
+        // Each reading drops its part of a second, and time passes between them.
+        let difference = since_boot - awake - asleep;
+        assert!((-2..=30).contains(&difference), "{since_boot} {awake} {asleep}");
+    }
+
+    #[test]
     fn the_wall_clock_agrees_with_file_times() {
         // A stall is this clock less a log's mtime, so the two must share an
         // epoch and a unit.
