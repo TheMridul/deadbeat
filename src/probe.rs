@@ -840,4 +840,17 @@ mod tests {
         // What `tput sgr0` prints on most terminals: a charset, then a reset.
         assert_eq!(last_line(b"\x1b[1mdone\x1b(B\x1b[m\n"), "done");
     }
+
+    #[test]
+    fn login_noise_without_a_newline_does_not_hide_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.log"), "step 9\n").unwrap();
+        let mut job = ssh();
+        // sshd's bash reads .bashrc, and one that sets the terminal's title
+        // or runs `echo -n` leaves the cursor in the middle of a line.
+        let script = format!("printf 'Welcome to box'; {}", command(&job).unwrap().args.last().unwrap());
+        let output = std::process::Command::new("sh").args(["-c", &script]).env("HOME", dir.path()).output().unwrap();
+        evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"));
+    }
 }
