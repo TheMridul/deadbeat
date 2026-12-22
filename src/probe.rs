@@ -1344,6 +1344,31 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_progress_bar_is_not_sent_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = |log: &str| {
+            fs::write(dir.path().join("run.log"), log).unwrap();
+            let mut job = ssh();
+            let output = through_login_shell("sh", &job, dir.path()).unwrap();
+            evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+            assert_eq!(job.state, "running");
+            (output.stdout.len(), job.detail)
+        };
+        // One line of 1 MB, as tqdm writes it.
+        let bar: String = (0..50_000).map(|i| format!("\r{i:>5}/50000 |███ |")).collect();
+        let (sent, detail) = probe(&bar);
+        assert_eq!(detail, "49999/50000 |███ |");
+        assert!(sent < 20_000, "{sent} bytes");
+        // An ordinary log still costs its last three lines, and a line that
+        // is only fairly long still shows from its start.
+        let (sent, detail) = probe(&"step 8\n".repeat(5000));
+        assert_eq!(detail, "step 8");
+        assert!(sent < 100, "{sent} bytes");
+        let (_, detail) = probe(&format!("step 8\nmetrics {}\n", "0.25 ".repeat(3000)));
+        assert!(detail.starts_with("metrics 0.25"), "{detail}");
+    }
+
+    #[test]
     fn start_ticks_of_no_process_are_empty() {
         for pid in [0, -1, i64::MIN, 99_999_999, i64::MAX] {
             assert_eq!(start_ticks(pid), "", "{pid}");
