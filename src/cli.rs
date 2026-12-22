@@ -125,14 +125,14 @@ fn print_jobs(jobs: &[Job], as_json: bool) -> Result<(), String> {
     if jobs.is_empty() {
         return say("No jobs. Add one with deadbeat run or deadbeat add.\n");
     }
-    let mut text = String::new();
+    let mut lines = Vec::new();
     for job in jobs {
-        text += &format!("{}  {:<8}{}  ({})\n", job.id, job.state, job.name, job.source());
+        lines.push(format!("{}  {:<8}{}  ({})\n", job.id, job.state, job.name, job.source()));
         if !job.detail.is_empty() {
-            text += &format!("        {}\n", job.detail);
+            lines.push(format!("        {}\n", job.detail));
         }
     }
-    say(&text)
+    say(&lines.concat())
 }
 
 fn spec(value: Value) -> Map<String, Value> {
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!((job.kind.as_str(), job.state.as_str(), job.stall_minutes), ("local", "running", 7));
         assert_eq!((job.created, job.activity, job.suspend_seen), (5000, 5000, 77));
         assert_eq!(job.text("cwd"), work.to_str().unwrap());
-        assert!(!job.text("ticks").is_empty());
+        assert_ne!(job.text("ticks"), "");
         assert_eq!(job.text("ticks"), probe::start_ticks(job.number("pid")));
         fs::write(work.join("go"), "").unwrap();
         wait_until("an exit code", || fs::read_to_string(job.text("exit")).is_ok_and(|code| code == "4\n"));
@@ -723,7 +723,7 @@ mod tests {
                     .output()
                     .unwrap();
                 prop_assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-                let expected: String = words.iter().map(|word| format!("{word}\0")).collect();
+                let expected: String = words.iter().flat_map(|word| [word, "\0"]).collect();
                 prop_assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
             }
         }
