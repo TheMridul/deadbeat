@@ -255,8 +255,10 @@ pub fn start(
 ) -> Result<Job, String> {
     // Also creates the directories.
     let id = store.update(|jobs| unused_id(jobs, &store.log_dir(), store::new_id))?;
-    let log = store.log_dir().join(format!("{id}.log"));
-    let exit = store.log_dir().join(format!("{id}.exit"));
+    // Absolute, because the shell that writes them runs in `cwd`.
+    let logs = std::path::absolute(store.log_dir()).map_err(|e| format!("bad state directory: {e}"))?;
+    let log = logs.join(format!("{id}.log"));
+    let exit = logs.join(format!("{id}.exit"));
     // Everything that can fail is settled before the command starts, so a
     // failure never leaves it running unwatched.
     let utf8 = |path: &Path| path.to_str().map(str::to_string).ok_or(format!("{} is not UTF-8", path.display()));
