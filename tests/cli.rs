@@ -557,6 +557,39 @@ fn a_bad_command_line_says_what_is_wrong_and_changes_nothing() {
 }
 
 #[test]
+fn a_word_no_command_takes_is_refused() {
+    let sandbox = Sandbox::new();
+    let add = |name: &str| {
+        let job = json_of(&mut sandbox.command(&["add", "ec2", "--name", name, "--instance", "i-1", "--json"]));
+        job["id"].as_str().unwrap().to_string()
+    };
+    let [a, b] = ["a", "b"].map(add);
+    let before = std::fs::read_to_string(sandbox.path("state/jobs.json")).unwrap();
+    for (args, word) in [
+        // Only the first would be removed.
+        (&["remove", &a, &b][..], b.as_str()),
+        // Would answer for every job, not the one asked about.
+        (&["check", &a], &a),
+        (&["list", &a], &a),
+        // A name without its quotes.
+        (&["run", "--name", "my", "job", "--", "touch", "started"], "job"),
+        (&["add", "ec2", "--name", "my", "job", "--instance", "i-1"], "job"),
+        // A missing value: --stall is taken for the name.
+        (&["run", "--name", "--stall", "5", "--", "touch", "started"], "5"),
+        (&["add", "ssh", "--name", "n", "--host", "box", "--log", "--pid", "42"], "42"),
+        (&["list", "-j"], "-j"),
+        // Would install somewhere else.
+        (&["skill", "install", "here"], "here"),
+    ] {
+        let expected = (Some(1), String::new(), format!("deadbeat: unexpected word {word}; see deadbeat help\n"));
+        assert_eq!(finish(&mut sandbox.command(args)), expected, "{args:?}");
+    }
+    assert_eq!(std::fs::read_to_string(sandbox.path("state/jobs.json")).unwrap(), before);
+    assert!(!sandbox.path("work/started").exists());
+    assert!(!sandbox.path("home/.agents").exists());
+}
+
+#[test]
 fn help_goes_to_stdout_when_asked_for_and_to_stderr_when_not() {
     let sandbox = Sandbox::new();
     let (code, usage, err) = finish(&mut sandbox.command(&["help"]));
