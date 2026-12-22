@@ -700,6 +700,35 @@ mod tests {
     }
 
     #[test]
+    fn an_ssh_reply_may_have_carriage_returns_and_a_banner_like_the_marker() {
+        let mut job = ssh();
+        let reply = b"@deadbeats welcome you\r\n@deadbeat\r\n1000\r\n400\r\nalive\r\nstep 9\r\n";
+        evaluate(&mut job, 0, reply, b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str(), job.activity), ("running", "step 9", 4400));
+    }
+
+    #[test]
+    fn ssh_script_reports_when_the_log_was_written_and_when_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = |pid: Value| {
+            let mut job = job("ssh", json!({"host": "box", "log": "~/run.log", "pid": pid}));
+            let output = through_login_shell("sh", &job, dir.path()).unwrap();
+            evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+            (job.state, job.detail, job.activity)
+        };
+        assert_eq!(probe(json!(0)), ("unknown".into(), "Log not found on box".into(), 0));
+        assert_eq!(probe(json!(99_999_999)), ("ended".into(), "Process ended; no log".into(), 0));
+        // Written long ago, though read and renamed today. Blank lines at its
+        // end do not hide the last one with text.
+        let wrote = now() - 100_000;
+        write_at(&dir.path().join("run.log"), "step 9\n\n\n", wrote);
+        let (state, detail, activity) = probe(json!(0));
+        assert_eq!((state.as_str(), detail.as_str()), ("stalled", "step 9"));
+        // The script reads its clock a moment before ours.
+        assert!((wrote..wrote + 60).contains(&activity), "{}", activity - wrote);
+    }
+
+    #[test]
     fn a_dead_process_without_a_log_has_ended() {
         let mut job = ssh();
         evaluate(&mut job, 0, b"@deadbeat\n1000\n-1\ndead\n", b"", 5000);
@@ -712,6 +741,8 @@ mod tests {
         let args = command(&job).unwrap().args;
         let dashes = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[dashes + 1], "-oProxyCommand=evil");
+        // Nobody is there to type a password, and a dead host is given up on.
+        assert_eq!(args[..dashes], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=30"]);
     }
 
     #[test]
@@ -840,6 +871,26 @@ mod tests {
         // A reply that is neither an instance nor null is a failed check.
         evaluate(&mut fresh, 0, b"", b"", now());
         assert_eq!((fresh.state.as_str(), fresh.detail.as_str()), ("unknown", "Unexpected reply from AWS"));
+
+        // Last seen running: how it ran is no reason for its end.
+        let mut job = job_with_instance();
+        evaluate(&mut job, 0, running, b"", now());
+        evaluate(&mut job, 0, b"null\n", b"", now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("ended", "Instance no longer exists"));
+        // Ended, with no reason saved.
+        job.detail.clear();
+        evaluate(&mut job, 0, b"null\n", b"", now());
+        assert_eq!(job.detail, "Instance no longer exists");
+        // A mistyped id was never an instance, so nothing has ended.
+        let malformed = b"An error occurred (InvalidInstanceID.Malformed) when calling";
+        evaluate(&mut job, 254, b"", malformed, now());
+        assert_eq!(job.state, "unknown");
+        // Only AWS says null for something that is gone.
+        for kind in ["ssh", "git", "kaggle"] {
+            let mut job = self::job(kind, json!({}));
+            evaluate(&mut job, 0, b"null\n", b"", now());
+            assert_eq!(job.state, "unknown", "{kind}");
+        }
     }
 
     fn job_with_instance() -> Job {
@@ -946,6 +997,8 @@ mod tests {
     fn last_line_cleans_progress_output() {
         assert_eq!(last_line(b"a\n\x1b[32m 50%\r 100% done\x1b[0m\n\n"), "100% done");
         assert_eq!(last_line(b""), "");
+        // Bars that end with the carriage return, padded to wipe the old text.
+        assert_eq!(last_line(b"step 1\n 10%   \r 20%   \r"), "20%");
     }
 
     #[test]
@@ -977,6 +1030,8 @@ mod tests {
         assert_eq!(last_line(b"\x1b[>4;1m\x1b[?25lsaved\x1b[?25h"), "saved");
         // What `tput sgr0` prints on most terminals: a charset, then a reset.
         assert_eq!(last_line(b"\x1b[1mdone\x1b(B\x1b[m\n"), "done");
+        // Any other escape may stay, but takes no text with it.
+        assert!(last_line(b"\x1b7saved\n").ends_with("saved"));
     }
 
     #[test]
@@ -1109,6 +1164,13 @@ mod tests {
     }
 
     #[test]
+    fn a_check_with_a_negative_code_has_failed() {
+        let mut job = ssh();
+        evaluate(&mut job, -1, b"@deadbeat\n1000\n990\nalive\n", b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "Exited with code -1"));
+    }
+
+    #[test]
     fn a_kind_from_a_newer_version_is_left_as_it_was() {
         let mut job = Job { state: "running".into(), detail: "x".into(), activity: 42, ..job("later", json!({})) };
         assert!(command(&job).is_none());
@@ -1223,6 +1285,10 @@ mod tests {
             evaluate(&mut job, 0, format!("me/k has status \"{status}\"\n").as_bytes(), b"", 5000);
             assert_eq!((job.state.as_str(), job.detail.as_str()), (state, detail), "{status}");
         }
+        // A status nobody knows is not a sign of life.
+        let mut paused = Job { activity: 42, state: "running".into(), ..self::job("kaggle", json!({})) };
+        evaluate(&mut paused, 0, b"me/k has status \"paused\"\n", b"", 5000);
+        assert_eq!((paused.state.as_str(), paused.activity), ("unknown", 42));
         // An upgrade notice may come first, and the message may be empty.
         let reply = b"Warning: a newer version is out\nme/k has status \"error\"\nFailure message: \"\"\n";
         evaluate(&mut job, 0, reply, b"", 5000);
@@ -1243,6 +1309,7 @@ mod tests {
     fn kaggle_errors_come_from_whichever_stream_has_them() {
         let refused = "Kaggle refused the credentials; run kaggle auth login";
         assert_eq!(kaggle_error(b"", b"401 Client Error: Unauthorized for url: https://", 1), refused);
+        assert_eq!(kaggle_error(b"", b"401 Client Error: for url: https://", 1), refused);
         assert_eq!(kaggle_error(b"Unauthorized: you must download an API key\n", b"", 1), refused);
         assert_eq!(kaggle_error(b"noise\nNo kernel\n", b"", 1), "No kernel");
         assert_eq!(kaggle_error(b"noise\n", b"Connection reset\n", 1), "Connection reset");
@@ -1260,6 +1327,7 @@ mod tests {
         let session = "AWS session ended; run aws login";
         assert_eq!(error_text(b"(ExpiredToken) when calling the DescribeInstances operation", 254, true), session);
         assert_eq!(error_text(b"Token has EXPIRED and refresh failed", 255, true), session);
+        assert_eq!(error_text(b"Refresh failed. Please run aws login.", 255, true), session);
         assert_eq!(error_text(b"Unable to locate credentials", 253, false), "Unable to locate credentials");
     }
 
@@ -1269,7 +1337,9 @@ mod tests {
         let without = command(&job).unwrap();
         assert_eq!(without.program, "aws");
         assert_eq!(without.args[..4], ["ec2", "describe-instances", "--instance-ids", "i-0123456789abcdef0"]);
-        assert!(!without.args.contains(&"--region".to_string()));
+        let query = "Reservations[0].Instances[0].\
+                     {state:State.Name,launch:LaunchTime,lifecycle:InstanceLifecycle,reason:StateTransitionReason}";
+        assert_eq!(without.args[4..], ["--output", "json", "--query", query]);
         job.spec.insert("region".into(), json!("ap-south-1"));
         let with = command(&job).unwrap().args;
         assert_eq!(with[..without.args.len()], without.args);
@@ -1287,6 +1357,9 @@ mod tests {
         let command = command(&job).unwrap();
         assert_eq!(command.program, "gh");
         assert_eq!(command.args[..2], ["api", "repos/o/r/commits/feature/näme"]);
+        // When it was committed (a rebase keeps the author's date), and its subject.
+        let filter = r#"[.commit.committer.date, (.commit.message|split("\n")[0])]|@tsv"#;
+        assert_eq!(command.args[2..], ["--jq", filter]);
     }
 
     #[test]
@@ -1307,6 +1380,8 @@ mod tests {
         // kill -0 -1 would ask about every process there is.
         assert_eq!(process(json!(-1)), "-");
         assert_eq!(process(json!(std::process::id())), "alive");
+        // The job itself, in a container.
+        assert_eq!(process(json!(1)), "alive");
         // Above the kernel's largest pid.
         assert_eq!(process(json!(99_999_999)), "dead");
     }
@@ -1383,7 +1458,7 @@ mod tests {
             (output.stdout.len(), job.detail)
         };
         // One line of 1 MB, as tqdm writes it.
-        let bar: String = (0..50_000).map(|i| format!("\r{i:>5}/50000 |███ |")).collect();
+        let bar = "\r12345/50000 |███ |".repeat(50_000) + "\r49999/50000 |███ |";
         let (sent, detail) = probe(&bar);
         assert_eq!(detail, "49999/50000 |███ |");
         assert!(sent < 20_000, "{sent} bytes");
@@ -1415,6 +1490,10 @@ mod tests {
             evaluate_local(&mut local, now(), 0);
             assert_eq!(local.detail, "😀".repeat(200), "local, {before}");
         }
+        // The first and last bytes that only continue a character, and no more
+        // of them than one character can leave.
+        assert_eq!(last_line(b"\x80\xbfx"), "x");
+        assert_eq!(last_line(b"\x80\x80\x80\x80x"), "\u{fffd}x");
     }
 
     #[test]
