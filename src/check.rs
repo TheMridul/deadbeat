@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn a_program_can_neither_prompt_nor_page() {
-        let (code, out, _) = sh("cat; echo \"[$GH_PROMPT_DISABLED][$AWS_PAGER][$DBUS_SESSION_BUS_ADDRESS]\"");
+        let (code, out, _) = sh("cat; echo \"[$GH_PROMPT_DISABLED][${AWS_PAGER-unset}][$DBUS_SESSION_BUS_ADDRESS]\"");
         assert_eq!((code, out.as_str()), (0, "[1][][unix:path=/nonexistent]\n"));
     }
 
@@ -569,6 +569,36 @@ mod tests {
         // 0 is no known activity, which does not erase the last one known.
         merge(&mut jobs, &[Job { activity: 0, checked: 80, ..found.clone() }]);
         assert_eq!((jobs[1].activity, jobs[1].checked), (60, 80));
+        // Any other is taken, also an earlier one: a log dated 1970, or one
+        // replaced by an older file.
+        merge(&mut jobs, &[Job { activity: 1, checked: 90, ..found }]);
+        assert_eq!(jobs[1].activity, 1);
+    }
+
+    #[test]
+    fn an_ending_wins_over_a_result_from_the_same_second_that_saw_the_job_alive() {
+        for ending in ["done", "failed", "ended"] {
+            for alive in ["running", "stalled"] {
+                let mut jobs = vec![Job { notified: ending.into(), checked: 50, ..job("a", "ssh", ending) }];
+                let before = jobs.clone();
+                let alerts = merge(&mut jobs, &[Job { checked: 50, ..job("a", "ssh", alive) }]);
+                assert!(alerts.new.is_empty() && jobs == before, "{ending} {alive}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_saved_check_is_compared_with_the_clock_as_it_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        // Running before and after, so nothing here is worth a notification.
+        let seen = |at: i64, detail: &str| Job { checked: at, detail: detail.into(), ..job("a", "ssh", "running") };
+        store.update(|jobs| jobs.push(seen(5000, "newer"))).unwrap();
+        record(&store, &[seen(4000, "older")], &Stopped { now: 5001, asleep: 0 }).unwrap();
+        assert_eq!(store.load(), [seen(5000, "newer")]);
+        // The clock has been set back since: 5000 is still to come.
+        record(&store, &[seen(4000, "latest")], &Stopped { now: 4001, asleep: 0 }).unwrap();
+        assert_eq!(store.load(), [seen(4000, "latest")]);
     }
 
     #[test]
@@ -767,7 +797,7 @@ mod tests {
                                     match result.checked.cmp(&before.checked) {
                                         Ordering::Greater => true,
                                         // In the same second, an ending is the newer of the two.
-                                        Ordering::Equal => !(alive && is_over(&before.state)),
+                                        Ordering::Equal => !(alive && ["done", "failed", "ended"].contains(&before.state.as_str())),
                                         // Out of date, unless the time it is compared with never was.
                                         Ordering::Less => before.checked > now,
                                     }
