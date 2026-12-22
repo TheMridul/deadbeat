@@ -282,4 +282,255 @@ mod tests {
         assert_eq!(id.len(), 6);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
     }
+
+    fn job(kind: &str, spec: Value) -> Job {
+        Job { kind: kind.into(), spec: spec.as_object().unwrap().clone(), ..Job::default() }
+    }
+
+    fn mode(path: impl AsRef<Path>) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> =
+            fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn each_kind_says_what_it_watches() {
+        let spec = json!({
+            "command": "make all", "host": "box", "log": "/tmp/x.log", "instance": "i-0abc",
+            "repo": "o/r", "branch": "main", "kernel": "me/train",
+        });
+        let source = |kind: &str| job(kind, spec.clone()).source();
+        assert_eq!(source("local"), "make all");
+        assert_eq!(source("ssh"), "box:/tmp/x.log");
+        assert_eq!(source("ec2"), "i-0abc");
+        assert_eq!(source("git"), "o/r@main");
+        assert_eq!(source("kaggle"), "me/train");
+        // A kind from a newer version is still listed.
+        assert_eq!(source("slurm"), "slurm");
+        // A spec edited by hand may lack its fields.
+        assert_eq!(job("ssh", json!({})).source(), ":");
+        assert_eq!(job("local", json!({})).source(), "");
+    }
+
+    #[test]
+    fn a_missing_or_wrongly_typed_field_is_empty_or_zero() {
+        let job = job(
+            "ssh",
+            json!({
+                "host": "box", "pid": 42, "low": i64::MIN,
+                "text_pid": "42", "half": 1.5, "huge": u64::MAX, "none": null,
+            }),
+        );
+        assert_eq!((job.text("host"), job.number("pid"), job.number("low")), ("box", 42, i64::MIN));
+        assert_eq!((job.text("pid"), job.text("none"), job.text("missing")), ("", "", ""));
+        // A pid that is not a whole number in range must not turn into another
+        // process's.
+        for key in ["text_pid", "half", "huge", "none", "missing"] {
+            assert_eq!(job.number(key), 0, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_short_entry_gets_defaults_and_unknown_fields_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        fs::write(store.path(), r#"{"version": 9, "jobs": [{"id": "a", "colour": "red"}]}"#).unwrap();
+        assert_eq!(store.read().unwrap(), [Job { id: "a".into(), ..Job::default() }]);
+        let job = &store.load()[0];
+        // The defaults a check relies on: never suspended yet, nothing announced.
+        assert_eq!((job.stall_minutes, job.suspend_seen, job.state.as_str()), (20, -1, "unknown"));
+        fs::write(store.path(), "{}").unwrap();
+        assert_eq!(store.read().unwrap(), []);
+    }
+
+    #[test]
+    fn a_missing_file_is_no_jobs_but_an_unreadable_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("never-made"));
+        assert_eq!(store.read(), Ok(Vec::new()));
+        // Reading makes nothing.
+        assert!(!dir.path().join("never-made").exists());
+
+        // A directory in its place cannot be read, even by root.
+        let store = Store::new(dir.path());
+        fs::create_dir(store.path()).unwrap();
+        let err = store.read().unwrap_err();
+        assert!(err.starts_with("cannot read ") && err.contains("jobs.json"), "{err}");
+        assert!(store.load().is_empty());
+        let mut called = false;
+        assert_eq!(store.update(|_| called = true), Err(err));
+        assert!(!called);
+    }
+
+    #[test]
+    fn update_hands_back_what_the_change_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.update(|jobs| jobs.push(Job { id: "a".into(), ..Job::default() })).unwrap();
+        assert_eq!(store.update(|jobs| jobs.pop().map(|job| job.id)), Ok(Some("a".into())));
+        assert_eq!(store.update(|jobs| jobs.len()), Ok(0));
+    }
+
+    #[test]
+    fn a_directory_that_was_open_to_others_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+        let store = Store::new(dir.path());
+        store.update(|_| ()).unwrap();
+        assert_eq!((mode(dir.path()), mode(store.log_dir())), (0o700, 0o700));
+    }
+
+    #[test]
+    fn a_save_leaves_only_its_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.update(|jobs| jobs.push(Job::default())).unwrap();
+        store.update(Vec::clear).unwrap();
+        assert_eq!(names(dir.path()), ["jobs.json", "jobs.lock", "logs"]);
+    }
+
+    #[test]
+    fn updates_from_many_threads_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (threads, each) = (6, 8);
+        thread::scope(|scope| {
+            for t in 0..threads {
+                // A store each, as separate deadbeat processes have.
+                let store = Store::new(dir.path());
+                scope.spawn(move || {
+                    for n in 0..each {
+                        store.update(|jobs| jobs.push(Job { id: format!("{t}-{n}"), ..Job::default() })).unwrap();
+                    }
+                });
+            }
+        });
+        let mut ids: Vec<String> = Store::new(dir.path()).read().unwrap().into_iter().map(|job| job.id).collect();
+        ids.sort();
+        let expected: Vec<String> = (0..threads).flat_map(|t| (0..each).map(move |n| format!("{t}-{n}"))).collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn an_update_waits_for_whoever_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.update(|_| ()).unwrap();
+        let held = File::open(dir.path().join("jobs.lock")).unwrap();
+        held.lock().unwrap();
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| store.update(|jobs| jobs.push(Job::default())));
+            thread::sleep(Duration::from_millis(200));
+            // Still waiting, and readers are not held up meanwhile.
+            assert!(!waiting.is_finished());
+            assert_eq!(store.read(), Ok(Vec::new()));
+            drop(held);
+            assert_eq!(waiting.join().unwrap(), Ok(()));
+        });
+        assert_eq!(store.load().len(), 1);
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn cases(cases: u32) -> ProptestConfig {
+            ProptestConfig { cases, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        /// What a spec holds: text and whole numbers, or whatever a hand edit
+        /// nests in it.
+        fn value() -> impl Strategy<Value = Value> {
+            let leaf = prop_oneof![
+                any::<String>().prop_map(Value::from),
+                any::<i64>().prop_map(Value::from),
+                any::<bool>().prop_map(Value::from),
+                Just(Value::Null),
+            ];
+            leaf.prop_recursive(2, 8, 3, |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..3).prop_map(Value::from),
+                    prop::collection::btree_map(any::<String>(), inner, 0..3)
+                        .prop_map(|map| Value::Object(map.into_iter().collect())),
+                ]
+            })
+        }
+
+        fn any_job() -> impl Strategy<Value = Job> {
+            (
+                any::<[String; 7]>(),
+                any::<[i64; 6]>(),
+                prop::collection::btree_map(any::<String>(), value(), 0..5),
+            )
+                .prop_map(|(texts, numbers, spec)| {
+                    let [id, name, kind, state, detail, notified, unsent] = texts;
+                    let [created, stall_minutes, activity, checked, suspended, suspend_seen] = numbers;
+                    let spec = spec.into_iter().collect();
+                    Job {
+                        id, name, kind, spec, created, stall_minutes, state, detail, activity, checked, suspended,
+                        suspend_seen, notified, unsent,
+                    }
+                })
+        }
+
+        /// Bytes for jobs.json: noise, JSON pieces in any order, or a good
+        /// file cut short, as a full disk or a bad edit leaves it.
+        fn contents() -> impl Strategy<Value = Vec<u8>> {
+            let pieces =
+                ["{", "}", "[", "]", ":", ",", r#""jobs""#, r#""id""#, r#""a""#, "null", "1", "1.5", r#""\ud800""#, " "];
+            let good = r#"{"jobs": [{"id": "a", "spec": {"pid": 1}, "created": 5}]}"#.as_bytes();
+            prop_oneof![
+                prop::collection::vec(any::<u8>(), 0..60),
+                prop::collection::vec(prop::sample::select(pieces.to_vec()), 0..12)
+                    .prop_map(|pieces| pieces.concat().into_bytes()),
+                (0..=good.len()).prop_map(move |end| good[..end].to_vec()),
+                (0..good.len(), any::<u8>()).prop_map(move |(at, byte)| {
+                    let mut bytes = good.to_vec();
+                    bytes[at] = byte;
+                    bytes
+                }),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(cases(128))]
+
+            #[test]
+            fn any_jobs_survive_a_save(jobs in prop::collection::vec(any_job(), 0..4)) {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Store::new(dir.path());
+                store.update(|stored| stored.clone_from(&jobs)).unwrap();
+                prop_assert_eq!(store.read(), Ok(jobs));
+            }
+
+            #[test]
+            fn a_file_that_does_not_parse_is_kept_as_it_is(bytes in contents()) {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Store::new(dir.path());
+                fs::write(store.path(), &bytes).unwrap();
+                let read = store.read();
+                let updated = store.update(|jobs| {
+                    jobs.push(Job::default());
+                    jobs.len()
+                });
+                match read {
+                    Ok(jobs) => {
+                        // Only valid JSON may be replaced, and its jobs carry over.
+                        prop_assert!(serde_json::from_slice::<Value>(&bytes).is_ok());
+                        prop_assert_eq!(updated, Ok(jobs.len() + 1));
+                        prop_assert_eq!(&store.load()[..jobs.len()], &jobs[..]);
+                    }
+                    Err(message) => {
+                        prop_assert!(store.load().is_empty());
+                        prop_assert_eq!(updated, Err(message));
+                        prop_assert_eq!(fs::read(store.path()).unwrap(), bytes);
+                    }
+                }
+            }
+        }
+    }
 }
