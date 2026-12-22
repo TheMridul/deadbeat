@@ -66,6 +66,15 @@ impl Options {
         }
     }
 
+    /// Fails on a word after the first `count`: one the command would ignore
+    /// is most often a value without its quotes, or a second ID.
+    fn at_most(&self, count: usize) -> Result<(), String> {
+        match self.positional.get(count) {
+            Some(word) => Err(format!("unexpected word {word}; see deadbeat help")),
+            None => Ok(()),
+        }
+    }
+
     fn stall(&self) -> Result<Option<i64>, String> {
         match self.values.get("stall") {
             None => Ok(None),
@@ -190,6 +199,7 @@ fn add(o: &Options) -> Result<(), String> {
         }
         _ => return Err("add takes ssh, ec2, git or kaggle".into()),
     }
+    o.at_most(2)?;
     job.name = o.value("name").to_string();
     if job.name.is_empty() {
         return Err("--name is required".into());
@@ -263,6 +273,7 @@ fn display_command(command: &[String]) -> String {
 
 fn run(o: &Options) -> Result<(), String> {
     let first = o.command.first().ok_or("nothing to run; put the command after --")?;
+    o.at_most(1)?;
     let name = o.values.get("name").filter(|name| !name.is_empty()).unwrap_or(first);
     let cwd = std::env::current_dir().map_err(|e| format!("no working directory: {e}"))?;
     let job = start(&Store::open(), name, &o.command, &cwd, o.stall()?.unwrap_or(20), &System)?;
@@ -371,7 +382,13 @@ fn unused_id(jobs: &[Job], logs: &Path, mut next: impl FnMut() -> String) -> Str
     }
 }
 
+fn list(o: &Options) -> Result<(), String> {
+    o.at_most(1)?;
+    print_jobs(&Store::open().read()?, o.json)
+}
+
 fn check(o: &Options) -> Result<(), String> {
+    o.at_most(1)?;
     let store = Store::open();
     let results = check::probe_all(store.read()?, &System);
     check::record(&store, &results, &System)?;
@@ -380,6 +397,7 @@ fn check(o: &Options) -> Result<(), String> {
 
 fn remove(o: &Options) -> Result<(), String> {
     let id = o.positional.get(1).ok_or("which job? deadbeat remove ID")?;
+    o.at_most(2)?;
     let found = Store::open().update(|jobs| {
         let before = jobs.len();
         jobs.retain(|job| &job.id != id);
@@ -396,6 +414,7 @@ fn remove(o: &Options) -> Result<(), String> {
 }
 
 fn install_skill(o: &Options) -> Result<(), String> {
+    o.at_most(2)?;
     let root = std::env::var_os("DEADBEAT_SKILL_DIR")
         .filter(|dir| !dir.is_empty())
         .map_or_else(|| store::home().join(".agents/skills"), PathBuf::from);
@@ -431,7 +450,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         Some("run") => run(&o),
         Some("add") => add(&o),
-        Some("list") => print_jobs(&Store::open().read()?, o.json),
+        Some("list") => list(&o),
         Some("check") => check(&o),
         Some("remove") => remove(&o),
         Some("skill") if o.positional.get(1).map(String::as_str) == Some("install") => install_skill(&o),
