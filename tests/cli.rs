@@ -279,3 +279,85 @@ fn the_timer_leaves_jobs_that_a_check_starts_running() {
     let unit = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/pkgbuild/deadbeat.service")).unwrap();
     assert!(unit.lines().any(|line| line.trim() == "KillMode=process"), "{unit}");
 }
+
+/// A directory of its own for one test: state, home and working directory,
+/// with stand-ins for every tool that would reach the network or the desktop.
+struct Sandbox {
+    dir: tempfile::TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let sandbox = Sandbox { dir: tempfile::tempdir().unwrap() };
+        for dir in ["bin", "home", "work"] {
+            std::fs::create_dir(sandbox.path(dir)).unwrap();
+        }
+        for tool in ["notify-send", "ssh", "aws", "gh"] {
+            sandbox.script(&format!("bin/{tool}"), "exit 1");
+        }
+        // Every kernel is complete, and "output" writes a file where asked.
+        sandbox.script(
+            "bin/kaggle",
+            "case $2 in status) echo '\"KernelWorkerStatus.COMPLETE\"' ;; output) echo fetched > \"$5/result.txt\" ;; esac",
+        );
+        sandbox
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn script(&self, name: &str, body: &str) {
+        std::fs::write(self.path(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(self.path(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_deadbeat"));
+        command
+            .args(args)
+            .current_dir(self.path("work"))
+            .env("DEADBEAT_STATE_DIR", self.path("state"))
+            .env("HOME", self.path("home"))
+            .env("PATH", format!("{}:/usr/bin:/bin", self.path("bin").display()))
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("DEADBEAT_SKILL_DIR");
+        command
+    }
+}
+
+/// Runs a command to its end: its exit code, stdout and stderr.
+fn finish(command: &mut Command) -> (Option<i32>, String, String) {
+    let output = command.output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    (output.status.code(), text(&output.stdout), text(&output.stderr))
+}
+
+fn json_of(command: &mut Command) -> Value {
+    let (code, out, err) = finish(command);
+    assert_eq!(code, Some(0), "{err}");
+    serde_json::from_str(&out).unwrap()
+}
+
+/// What a file holds once something is written to it.
+fn wait_for(path: impl AsRef<Path>) -> String {
+    let path = path.as_ref();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(text) if !text.is_empty() => return text,
+            _ if Instant::now() > deadline => panic!("nothing in {} after 10 seconds", path.display()),
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+#[test]
+fn a_command_keeps_every_variable_it_was_started_with() {
+    let sandbox = Sandbox::new();
+    let mut run = sandbox.command(&["run", "--json", "--", "sh", "-c", "echo \"$log $exitf\""]);
+    let job = json_of(run.env("log", "debug").env("exitf", "mine"));
+    wait_for(job["spec"]["exit"].as_str().unwrap());
+    assert_eq!(wait_for(job["spec"]["log"].as_str().unwrap()), "debug mine\n");
+}
