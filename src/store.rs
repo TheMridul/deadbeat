@@ -289,7 +289,7 @@ mod tests {
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
-    fn job(kind: &str, spec: Value) -> Job {
+    fn job(kind: &str, spec: &Value) -> Job {
         Job { kind: kind.into(), spec: spec.as_object().unwrap().clone(), ..Job::default() }
     }
 
@@ -310,7 +310,7 @@ mod tests {
             "command": "make all", "host": "box", "log": "/tmp/x.log", "instance": "i-0abc",
             "repo": "o/r", "branch": "main", "kernel": "me/train",
         });
-        let source = |kind: &str| job(kind, spec.clone()).source();
+        let source = |kind: &str| job(kind, &spec).source();
         assert_eq!(source("local"), "make all");
         assert_eq!(source("ssh"), "box:/tmp/x.log");
         assert_eq!(source("ec2"), "i-0abc");
@@ -319,15 +319,15 @@ mod tests {
         // A kind from a newer version is still listed.
         assert_eq!(source("slurm"), "slurm");
         // A spec edited by hand may lack its fields.
-        assert_eq!(job("ssh", json!({})).source(), ":");
-        assert_eq!(job("local", json!({})).source(), "");
+        assert_eq!(job("ssh", &json!({})).source(), ":");
+        assert_eq!(job("local", &json!({})).source(), "");
     }
 
     #[test]
     fn a_missing_or_wrongly_typed_field_is_empty_or_zero() {
         let job = job(
             "ssh",
-            json!({
+            &json!({
                 "host": "box", "pid": 42, "low": i64::MIN,
                 "text_pid": "42", "half": 1.5, "huge": u64::MAX, "none": null,
             }),
@@ -367,7 +367,7 @@ mod tests {
         fs::create_dir(store.path()).unwrap();
         let err = store.read().unwrap_err();
         assert!(err.starts_with("cannot read ") && err.contains("jobs.json"), "{err}");
-        assert!(store.load().is_empty());
+        assert_eq!(store.load(), []);
         let mut called = false;
         assert_eq!(store.update(|_| called = true), Err(err));
         assert!(!called);
