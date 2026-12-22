@@ -912,4 +912,14 @@ mod tests {
         evaluate(&mut job, 0, b"@deadbeat\n1800000060\n30\nalive\nstep 9\n", b"", 1_800_000_000);
         assert_eq!(job.state, "stalled");
     }
+
+    #[test]
+    fn an_absurd_remote_time_does_not_crash_the_check() {
+        let mut job = ssh();
+        // A file's mtime can be set to anything 64 bits hold.
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n9223372036854775807\nalive\n", b"", 5000);
+        assert_eq!(job.state, "running");
+        evaluate(&mut job, 0, b"@deadbeat\n-9223372036854775808\n5\nalive\n", b"", 5000);
+        assert_eq!(job.state, "running");
+    }
 }
