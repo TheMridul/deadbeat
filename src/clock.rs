@@ -38,4 +38,28 @@ mod tests {
     fn the_suspend_clock_reads() {
         assert!(System.asleep() >= 0);
     }
+
+    #[test]
+    fn the_wall_clock_agrees_with_file_times() {
+        // A stall is this clock less a log's mtime, so the two must share an
+        // epoch and a unit.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let wrote = crate::probe::mtime(file.path()).unwrap();
+        let now = System.now();
+        assert!((wrote..wrote + 60).contains(&now), "wrote {wrote}, now {now}");
+    }
+
+    #[test]
+    fn the_suspend_clock_stands_still_while_the_machine_is_awake() {
+        // The two clocks it subtracts tick over at different moments, so
+        // readings may differ by a second, but time awake never adds up.
+        let readings: Vec<i64> = (0..24)
+            .map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                System.asleep()
+            })
+            .collect();
+        let (low, high) = (readings.iter().min().unwrap(), readings.iter().max().unwrap());
+        assert!(high - low <= 1, "{readings:?}");
+    }
 }
