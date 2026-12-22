@@ -168,9 +168,17 @@ pub fn command(job: &Job) -> Option<Command> {
         "ssh" => {
             let pid = job.number("pid");
             // kill -0 also fails for a live process of another user (one run
-            // under sudo), so /proc has the last word where there is one.
+            // under sudo), so /proc has the last word where there is one. It
+            // also tells a zombie, unless another thread outlives the first.
+            // With no /proc, or one that hides other users' files, no State
+            // is found and the process counts as alive.
             let pid_check = if pid > 0 {
-                format!("if kill -0 {pid} 2>/dev/null || [ -d /proc/{pid} ]; then echo alive; else echo dead; fi")
+                format!(
+                    "p=/proc/{pid}; if {{ kill -0 {pid} 2>/dev/null || [ -d $p ]; }} && \
+                     {{ ! grep -qs \"^State:[[:space:]]*[ZX]\" $p/status || \
+                     grep -qs \"^State:[[:space:]]*[^ZX[:space:]]\" $p/task/*/status; }}; \
+                     then echo alive; else echo dead; fi"
+                )
             } else {
                 "echo -".into()
             };
@@ -1291,6 +1299,48 @@ mod tests {
         child.wait().unwrap();
         evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("ended", "saved"));
+    }
+
+    #[test]
+    fn only_a_process_known_to_be_a_zombie_counts_as_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.log"), "step 9\n").unwrap();
+        let own = std::process::id();
+        // A stand-in for /proc: the state of the process, then of its threads.
+        let process = |pid: u32, status: Option<&str>, threads: &[&str]| {
+            let proc = tempfile::tempdir().unwrap();
+            let of = proc.path().join(pid.to_string());
+            if let Some(state) = status {
+                fs::create_dir(&of).unwrap();
+                fs::write(of.join("status"), format!("Name:\tState: Z\nUmask:\t0022\nState:\t{state}\n")).unwrap();
+            }
+            for (i, state) in threads.iter().enumerate() {
+                let task = of.join(format!("task/{i}"));
+                fs::create_dir_all(&task).unwrap();
+                fs::write(task.join("status"), format!("Name:\tx\nState:\t{state}\n")).unwrap();
+            }
+            let job = job("ssh", json!({"host": "box", "log": "~/run.log", "pid": pid}));
+            let script = command(&job).unwrap().args.pop().unwrap();
+            let script = script.replace("/proc/", &format!("{}/", proc.path().display()));
+            let mut sh = std::process::Command::new("sh");
+            let output = sh.args(["-c", &script]).env("HOME", dir.path()).output().unwrap();
+            String::from_utf8(output.stdout).unwrap().lines().nth(4).unwrap().to_string()
+        };
+        for state in ["R (running)", "S (sleeping)", "D (disk sleep)", "T (stopped)", "t (tracing stop)", "I (idle)"] {
+            assert_eq!(process(own, Some(state), &[state]), "alive", "{state}");
+        }
+        assert_eq!(process(own, Some("Z (zombie)"), &["Z (zombie)"]), "dead");
+        assert_eq!(process(own, Some("X (dead)"), &["X (dead)"]), "dead");
+        // The first thread has exited, and the others work on.
+        assert_eq!(process(own, Some("Z (zombie)"), &["Z (zombie)", "S (sleeping)"]), "alive");
+        // No /proc, as on macOS: only the signal tells.
+        assert_eq!(process(own, None, &[]), "alive");
+        assert_eq!(process(99_999_999, None, &[]), "dead");
+        // Another user's process, which cannot be signalled, and whose files
+        // /proc may hide (hidepid=1).
+        assert_eq!(process(99_999_999, Some("S (sleeping)"), &["S (sleeping)"]), "alive");
+        assert_eq!(process(99_999_999, Some("Z (zombie)"), &["Z (zombie)"]), "dead");
+        assert_eq!(process(99_999_999, Some(""), &[]), "alive");
     }
 
     #[test]
