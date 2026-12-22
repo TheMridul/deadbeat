@@ -41,10 +41,16 @@ Each has a failing test in its own commit, then the fix.
 | 21 | An argument that is not UTF-8 panicked | b41bbeb | 87c3a5f |
 | 22 | An empty `HOME` meant the current directory | b41bbeb | e3c91c6 |
 | 23 | A job checked as it ended could show an old last line | afed52e | 96f2bbf |
+| 24 | `kill PID`, with the pid `deadbeat run` prints, left the command running unwatched | 332821e | d934b80 |
+
+## Last check
+
+22 Dec 2026, 22:53: 131 unit, 31 CLI and 17 real-job tests pass in debug and release, with none ignored. 10 debug and 10 release runs of the suite showed no flakes. The 8 panel tests pass.
 
 ## Next
 
-- `kill PID`, with the pid that `deadbeat run` prints, stops only the wrapper shell; the command keeps running while the job is announced as failed. A worker is preparing a patch.
+- Install `cargo-fuzz` and `cargo-llvm-cov` if a fuzz target and a coverage figure are wanted. Good first fuzz targets: `probe::evaluate` and `probe::last_line`.
+- `kill PID` within a few milliseconds of `deadbeat run` can be lost on dash (5 of 900 tries by the worker); the job then keeps running and stays watched. `kill -9 PID` still leaves the command running.
 - The ssh probe's script fails (exit 127) when the remote login shell is fish. Running it through `sh -c` would fix it.
 - A probe that ignores TERM and is killed after 70 s probably reads "Exited with code 255" rather than "Timed out" (from reading the code, not run).
 - `--pid 0`, negative pids, `--branch ""`, `--region ""` and extra words after `remove ID` are accepted without a word.
