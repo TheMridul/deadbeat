@@ -268,8 +268,9 @@ pub fn start(
     let mut shell = Command::new("sh");
     shell
         // The subshell keeps a builtin such as exit or exec from ending this
-        // shell before it writes the exit code.
-        .args(["-c", r#"log=$1 exitf=$2; shift 2; ("$@") >"$log" 2>&1 </dev/null; echo $? >"$exitf""#, "deadbeat-run"])
+        // shell before it writes the exit code. No variables: assigning one
+        // that the environment already has would change it for the command.
+        .args(["-c", r#"(shift 2; "$@") >"$1" 2>&1 </dev/null; echo $? >"$2""#, "deadbeat-run"])
         .arg(&log)
         .arg(&exit)
         .args(command)
