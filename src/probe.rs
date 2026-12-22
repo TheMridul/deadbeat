@@ -488,7 +488,8 @@ pub fn evaluate_local(job: &mut Job, now: i64, asleep: i64) {
     }
 
     if alive {
-        let activity = mtime(&log).unwrap_or(job.created);
+        // At least 1, as for ssh: 0 means no activity is known.
+        let activity = mtime(&log).map_or(job.created, |time| time.max(1));
         track_suspend(job, activity, now, asleep);
         mark_activity(job, activity, now - job.suspended);
         return;
