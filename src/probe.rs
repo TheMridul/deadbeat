@@ -1216,11 +1216,15 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = i64::from(child.id());
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        // spawn can return a moment before the kernel sets the new name.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().contains("(x) Z 1 2 (y)") {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let ticks = start_ticks(pid);
         // Waiting closes its stdin, which ends it.
         child.wait().unwrap();
-        assert!(stat.contains("(x) Z 1 2 (y)"), "{stat}");
         assert!(ticks.parse::<u64>().is_ok_and(|ticks| ticks > 0), "{ticks:?}");
         assert_eq!(start_ticks(pid), "");
     }
