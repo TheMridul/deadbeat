@@ -287,12 +287,22 @@ pub fn start(
     // A small shell owns the command so its exit code lands in a file, which
     // is how a later `deadbeat check` tells done from failed. Its own session
     // keeps it alive when the terminal or agent that started it goes away.
-    let mut shell = Command::new("sh");
+    //
+    // timeout's pid is the job's, because a shell cannot pass a signal on while
+    // it waits for a command: kill PID would end the shell and leave the
+    // command running unwatched. timeout signals the whole group, and with a
+    // limit of 0 it does nothing else. Running the command with & instead would
+    // make some shells ignore SIGINT in it for good.
+    let mut shell = Command::new("timeout");
     shell
+        .args(["0", "sh"])
         // The subshell keeps a builtin such as exit or exec from ending this
         // shell before it writes the exit code. No variables: assigning one
         // that the environment already has would change it for the command.
-        .args(["-c", r#"(shift 2; "$@") >"$1" 2>&1 </dev/null; echo $? >"$2""#, "deadbeat-run"])
+        // The trap lets this shell outlive such a signal, to write the code
+        // once the command has ended; the command does not inherit it.
+        .args(["-c", r#"trap : TERM INT HUP QUIT; (shift 2; "$@") >"$1" 2>&1 </dev/null; echo $? >"$2""#])
+        .arg("deadbeat-run")
         .arg(&log)
         .arg(&exit)
         .args(command)
@@ -307,7 +317,7 @@ pub fn start(
             Ok(())
         });
     }
-    let child = shell.spawn().map_err(|e| format!("could not start sh: {e}"))?;
+    let child = shell.spawn().map_err(|e| format!("could not start timeout: {e}"))?;
     let pid = i64::from(child.id());
 
     let started = clock.now();
