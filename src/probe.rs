@@ -423,14 +423,16 @@ pub fn evaluate_local(job: &mut Job, now: i64, asleep: i64) {
     job.checked = now;
     let log = job.text("log").to_string();
     let exit_path = job.text("exit").to_string();
-    job.detail = last_line(&tail(&log, 4096));
 
     let ticks = job.text("ticks").to_string();
     let alive = !ticks.is_empty() && start_ticks(job.number("pid")) == ticks;
     // Read after the liveness test: the wrapper writes the code and then
     // exits, so a code read first could be missing for a job that finished
-    // between the two reads.
-    if let Some(code) = exit_code(&exit_path) {
+    // between the two reads. The log is read last for the same reason: its
+    // last line is only certain once the job is over.
+    let code = exit_code(&exit_path);
+    job.detail = last_line(&tail(&log, 4096));
+    if let Some(code) = code {
         job.activity = mtime(&exit_path).unwrap_or(now);
         if code == 0 {
             job.state = "done".into();
