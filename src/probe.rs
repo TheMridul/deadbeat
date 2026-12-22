@@ -951,6 +951,10 @@ mod tests {
     fn remote_paths_are_quoted() {
         assert_eq!(remote_path("~/a b'c"), r#""$HOME"/'a b'\''c'"#);
         assert_eq!(remote_path("/var/log/x"), "'/var/log/x'");
+        assert_eq!(remote_path("~"), r#""$HOME""#);
+        // Only the user's own home, and only at the start.
+        assert_eq!(remote_path("~bob/x"), "'~bob/x'");
+        assert_eq!(remote_path("/a/~/x"), "'/a/~/x'");
     }
 
     #[test]
@@ -1004,6 +1008,15 @@ mod tests {
         assert_eq!(job.detail, r"Match \d+ in C:\new");
         evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tAlign\\tthe table\n", b"", now());
         assert_eq!(job.detail, "Align\tthe table");
+    }
+
+    #[test]
+    fn every_tsv_escape_is_undone_once() {
+        assert_eq!(unescape_tsv(r"a\\b\tc\rd\ne"), "a\\b\tc\rd\ne");
+        // The first backslash escapes the second, which leaves a plain n.
+        assert_eq!(unescape_tsv(r"\\n"), r"\n");
+        // Not something jq writes: kept as it is.
+        assert_eq!(unescape_tsv(r"\x \"), r"\x \");
     }
 
     #[test]
