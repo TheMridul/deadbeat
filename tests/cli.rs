@@ -412,3 +412,16 @@ fn a_run_with_an_empty_name_is_named_after_its_command() {
     let job = json_of(&mut sandbox.command(&["run", "--name", "", "--json", "--", "true"]));
     assert_eq!(job["name"], "true");
 }
+
+#[test]
+fn a_repository_given_as_a_url_is_refused() {
+    // GitHub's API has no such repository, so the job would stay unknown and
+    // never notify.
+    let sandbox = Sandbox::new();
+    for repo in ["https://github.com/me/lab", "git@github.com:me/lab.git", "me/", "/lab", "me/lab/tree", "/"] {
+        let (code, _, err) = finish(&mut sandbox.command(&["add", "git", "--name", "g", "--repo", repo]));
+        assert_eq!((code, err.as_str()), (Some(1), "deadbeat: add git needs --repo OWNER/REPO\n"), "{repo}");
+    }
+    let job = json_of(&mut sandbox.command(&["add", "git", "--name", "g", "--repo", "my-org/my_lab.js", "--json"]));
+    assert_eq!(job["spec"]["repo"], "my-org/my_lab.js");
+}
