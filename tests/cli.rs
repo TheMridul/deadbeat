@@ -516,9 +516,12 @@ fn a_bad_command_line_says_what_is_wrong_and_changes_nothing() {
         (vec!["add", "ssh", "--name", "n", "--host", "box"], "add ssh needs --host and --log"),
         (vec!["add", "ssh", "--name", "n", "--log", "x"], "add ssh needs --host and --log"),
         (vec!["add", "ssh", "--name", "n", "--log", "x", "--host", ""], "add ssh needs --host and --log"),
-        (with(&["--name", "n", "--pid", "abc"]), "--pid takes a number"),
+        (with(&["--name", "n", "--pid", "abc"]), "--pid takes a number from 1"),
         // As from --pid "$(pgrep train)" when nothing matched.
-        (with(&["--name", "n", "--pid", ""]), "--pid takes a number"),
+        (with(&["--name", "n", "--pid", ""]), "--pid takes a number from 1"),
+        // The check would skip such a pid, so nobody would hear it had ended.
+        (with(&["--name", "n", "--pid", "0"]), "--pid takes a number from 1"),
+        (with(&["--name", "n", "--pid", "-42"]), "--pid takes a number from 1"),
         (with(&[]), "--name is required"),
         (with(&["--name", ""]), "--name is required"),
         (with(&["--name", "n", "--stall", "0"]), "--stall takes a number of minutes"),
