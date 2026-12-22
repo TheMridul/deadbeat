@@ -496,6 +496,30 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_job_shows_its_last_line_even_when_checked_as_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, exit) = (dir.path().join("job.log"), dir.path().join("job.exit"));
+        // The order in which a job ends, over and over, while checks go on.
+        for _ in 0..300 {
+            let _ = fs::remove_file(&exit);
+            fs::write(&log, "step 1\n").unwrap();
+            let ending = std::thread::spawn({
+                let (log, exit) = (log.clone(), exit.clone());
+                move || {
+                    fs::write(log, "step 1\nsaved the model\n").unwrap();
+                    fs::write(exit, "0\n").unwrap();
+                }
+            });
+            let mut job = local(dir.path());
+            while job.state != "done" {
+                evaluate_local(&mut job, now(), 0);
+            }
+            ending.join().unwrap();
+            assert_eq!(job.detail, "saved the model");
+        }
+    }
+
+    #[test]
     fn local_job_stalls_when_its_log_goes_quiet() {
         let dir = tempfile::tempdir().unwrap();
         let mut job = local(dir.path());
