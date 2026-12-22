@@ -298,7 +298,10 @@ impl Sandbox {
         // Every kernel is complete, and "output" writes a file where asked.
         sandbox.script(
             "bin/kaggle",
-            "case $2 in status) echo '\"KernelWorkerStatus.COMPLETE\"' ;; output) echo fetched > \"$5/result.txt\" ;; esac",
+            "case $2 in\n\
+             status) echo \"$3 has status \\\"KernelWorkerStatus.COMPLETE\\\"\" ;;\n\
+             output) echo fetched > \"$5/result.txt\" ;;\n\
+             esac",
         );
         sandbox
     }
