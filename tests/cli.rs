@@ -447,7 +447,6 @@ fn output_nobody_can_read_never_panics() {
 }
 
 #[test]
-#[ignore = "bug: src/main.rs reads its arguments with std::env::args, which panics"]
 fn an_argument_that_is_not_utf8_fails_with_a_message() {
     use std::os::unix::ffi::OsStrExt;
     let sandbox = Sandbox::new();
