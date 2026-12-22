@@ -353,7 +353,7 @@ mod tests {
         Job { id: id.into(), name: id.into(), kind: kind.into(), state: state.into(), ..Job::default() }
     }
 
-    fn with_spec(job: Job, spec: serde_json::Value) -> Job {
+    fn with_spec(job: Job, spec: &serde_json::Value) -> Job {
         Job { spec: spec.as_object().unwrap().clone(), ..job }
     }
 
@@ -393,13 +393,13 @@ mod tests {
         std::fs::write(dir.path().join("job.exit"), "4\n").unwrap();
         let local = |exit: &str| {
             let spec = serde_json::json!({"log": "/nonexistent", "exit": dir.path().join(exit), "pid": 0, "ticks": ""});
-            with_spec(job(exit, "local", "running"), spec)
+            with_spec(job(exit, "local", "running"), &spec)
         };
         // echo stands in for the kaggle CLI: it repeats the kernel, here a
         // whole status line.
         let kaggle = |id: &str, cli: &str, status: &str| {
             let spec = serde_json::json!({"cli": cli, "kernel": format!("me/k has status \"{status}\"")});
-            with_spec(job(id, "kaggle", "running"), spec)
+            with_spec(job(id, "kaggle", "running"), &spec)
         };
         let later = Job { detail: "as it was".into(), checked: 7, ..job("later", "slurm", "running") };
         let jobs = vec![
@@ -425,7 +425,7 @@ mod tests {
             ]
         );
         assert_eq!(checked[2], later);
-        assert!(probe_all(Vec::new(), &Stopped { now: 5000, asleep: 0 }).is_empty());
+        assert_eq!(probe_all(Vec::new(), &Stopped { now: 5000, asleep: 0 }), []);
     }
 
     #[test]
@@ -434,7 +434,7 @@ mod tests {
         struct Nanos;
         impl Clock for Nanos {
             fn now(&self) -> i64 {
-                std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64
+                std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos().try_into().unwrap()
             }
 
             fn asleep(&self) -> i64 {
@@ -447,7 +447,10 @@ mod tests {
         let slow = dir.path().join("slow");
         let write = "printf '#!/bin/sh\\nsleep 0.6\\n' >\"$1\" && chmod +x \"$1\"";
         assert!(Command::new("sh").args(["-c", write, "sh"]).arg(&slow).status().unwrap().success());
-        let kaggle = |cli: &str| with_spec(job(cli, "kaggle", "running"), serde_json::json!({"cli": cli, "kernel": "k"}));
+        let kaggle = |cli: &str| {
+            let spec = serde_json::json!({"cli": cli, "kernel": "me/k"});
+            with_spec(job(cli, "kaggle", "running"), &spec)
+        };
         // An unreachable host ahead of a quick job in the list. Dated by the
         // slow answer, the quick one looks newer than what an overlapping
         // check found and saved meanwhile, and undoes it.
@@ -464,7 +467,7 @@ mod tests {
         // This very process stands in for the job's.
         let pid = i64::from(std::process::id());
         let spec = serde_json::json!({"log": log, "exit": "", "pid": pid, "ticks": probe::start_ticks(pid)});
-        let running = Job { activity: wrote, suspend_seen: 100, ..with_spec(job("a", "local", "running"), spec) };
+        let running = Job { activity: wrote, suspend_seen: 100, ..with_spec(job("a", "local", "running"), &spec) };
         // An hour since the last line, all but ten minutes of it asleep.
         let clock = Stopped { now: wrote + 3600, asleep: 100 + 3000 };
         let checked = &probe_all(vec![running.clone()], &clock)[0];
@@ -563,7 +566,7 @@ mod tests {
     fn only_a_finished_kaggle_run_has_output_to_fetch() {
         let spec = serde_json::json!({"kernel": "me/train", "cli": "kaggle", "output": "/out"});
         let fetches = |kind: &str, state: &str| {
-            output_download(&with_spec(job("train", kind, state), spec.clone())).is_some()
+            output_download(&with_spec(job("train", kind, state), &spec)).is_some()
         };
         for state in ["running", "stalled", "ended", "unknown", ""] {
             assert!(!fetches("kaggle", state), "{state}");
@@ -572,6 +575,154 @@ mod tests {
         // The download itself is a local job, and must not start another.
         assert!(!fetches("local", "done"));
         let empty = serde_json::json!({"kernel": "me/train", "cli": "kaggle", "output": ""});
-        assert!(output_download(&with_spec(job("train", "kaggle", "done"), empty)).is_none());
+        assert!(output_download(&with_spec(job("train", "kaggle", "done"), &empty)).is_none());
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        const STATES: [&str; 6] = ["running", "stalled", "done", "failed", "ended", "unknown"];
+        const IDS: [&str; 3] = ["a", "b", "c"];
+
+        fn state() -> impl Strategy<Value = &'static str> {
+            prop::sample::select(STATES.to_vec())
+        }
+
+        /// The stretches of one state in a job's history, each with its
+        /// length. A failed check says nothing about the job, so it neither
+        /// ends a stretch nor lengthens one.
+        fn stretches(history: &[&'static str]) -> Vec<(&'static str, usize)> {
+            let mut stretches: Vec<(&str, usize)> = Vec::new();
+            for &state in history.iter().filter(|state| **state != "unknown") {
+                match stretches.last_mut() {
+                    Some((last, length)) if *last == state => *length += 1,
+                    _ => stretches.push((state, 1)),
+                }
+            }
+            stretches
+        }
+
+        #[derive(Clone, Debug)]
+        enum Event {
+            /// A check saves what it found: for each job, a state and how
+            /// long ago its answer came, or nothing for a job it did not know.
+            Save { after: i64, found: Vec<Option<(&'static str, i64)>> },
+            /// The oldest check still notifying is done, and which of its
+            /// notifications showed.
+            Notified([bool; 3]),
+            /// The user removes a job.
+            Remove(usize),
+        }
+
+        fn event() -> impl Strategy<Value = Event> {
+            let found = prop::collection::vec(prop::option::weighted(0.9, (state(), 0..60_i64)), IDS.len());
+            prop_oneof![
+                8 => (0..40_i64, found).prop_map(|(after, found)| Event::Save { after, found }),
+                6 => any::<[bool; 3]>().prop_map(Event::Notified),
+                1 => (0..IDS.len()).prop_map(Event::Remove),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..ProptestConfig::default() })]
+
+            #[test]
+            fn overlapping_checks_announce_each_stretch_once(events in prop::collection::vec(event(), 1..60)) {
+                let mut now = 1000;
+                let mut stored: Vec<Job> = IDS.iter().map(|id| job(id, "ssh", "running")).collect();
+                // For each job: the states of the results that were not out of
+                // date, how often it was announced, and the states whose
+                // notification failed since then and was not tried again.
+                let mut history = [const { Vec::new() }; IDS.len()];
+                let mut announced = [0; IDS.len()];
+                let mut owed = [const { Vec::<String>::new() }; IDS.len()];
+                let mut notifying = std::collections::VecDeque::new();
+                let index = |job: &Job| IDS.iter().position(|id| *id == job.id).unwrap();
+                for event in events {
+                    match event {
+                        Event::Save { after, found } => {
+                            now += after;
+                            let results: Vec<Job> = IDS
+                                .iter()
+                                .zip(&found)
+                                .filter_map(|(id, found)| found.map(|(state, ago)| (id, state, ago)))
+                                .map(|(id, state, ago)| Job { checked: now - ago, ..job(id, "ssh", state) })
+                                .collect();
+                            let before = stored.clone();
+                            let alerts = super::super::merge(&mut stored, &results, now);
+
+                            let ids = |jobs: &[Job]| jobs.iter().map(|job| job.id.clone()).collect::<Vec<_>>();
+                            prop_assert_eq!(ids(&stored), ids(&before));
+                            for (job, before) in stored.iter().zip(&before) {
+                                prop_assert!(job.checked >= before.checked);
+                                match results.iter().find(|result| result.id == job.id) {
+                                    Some(result) if result.checked >= before.checked => {
+                                        prop_assert_eq!((&job.state, job.checked), (&result.state, result.checked));
+                                        history[index(job)].push(found[index(job)].unwrap().0);
+                                    }
+                                    _ => prop_assert_eq!(job, before),
+                                }
+                            }
+                            for job in &alerts.new {
+                                announced[index(job)] += 1;
+                                // Whatever failed before was about a state now over.
+                                owed[index(job)].clear();
+                            }
+                            for job in &alerts.retry {
+                                let owed = &mut owed[index(job)];
+                                prop_assert!(owed.contains(&job.state), "{} retried without a failure", job.state);
+                                owed.retain(|state| *state != job.state);
+                            }
+                            notifying.push_back([alerts.new, alerts.retry].concat());
+                        }
+                        Event::Notified(shown) => {
+                            let Some(alerts) = notifying.pop_front() else { continue };
+                            let unsent: Vec<&Job> = alerts.iter().filter(|job| !shown[index(job)]).collect();
+                            mark_unsent(&mut stored, &unsent);
+                            for job in unsent {
+                                owed[index(job)].push(job.state.clone());
+                            }
+                        }
+                        Event::Remove(which) => stored.retain(|job| job.id != IDS[which]),
+                    }
+                }
+                for (history, announced) in history.iter().zip(announced) {
+                    let alerts = stretches(history).iter().filter(|(state, _)| ALERTS.contains(state)).count();
+                    prop_assert_eq!(announced, alerts, "{:?}", history);
+                }
+            }
+
+            #[test]
+            fn checks_in_turn_try_each_notification_until_it_shows(
+                checks in prop::collection::vec((state(), any::<bool>()), 1..40),
+            ) {
+                let mut stored = vec![job("a", "ssh", "running")];
+                // For each stretch, the notifications tried in it.
+                let mut tried: Vec<Vec<bool>> = Vec::new();
+                let mut history = Vec::new();
+                for (at, &(state, shows)) in (1..).zip(&checks) {
+                    history.push(state);
+                    tried.resize(stretches(&history).len(), Vec::new());
+                    let alerts = merge(&mut stored, &[Job { checked: at, ..job("a", "ssh", state) }]);
+                    for alert in alerts.new.iter().chain(&alerts.retry) {
+                        prop_assert_eq!(&alert.state, state);
+                        tried.last_mut().unwrap().push(shows);
+                        if !shows {
+                            mark_unsent(&mut stored, &[alert]);
+                        }
+                    }
+                }
+                for ((state, length), tried) in stretches(&history).into_iter().zip(tried) {
+                    if !ALERTS.contains(&state) {
+                        prop_assert!(tried.is_empty());
+                        continue;
+                    }
+                    // Every check of the stretch tries, up to the first that shows it.
+                    let shown = tried.iter().position(|shown| *shown);
+                    prop_assert_eq!(tried.len(), shown.map_or(length, |first| first + 1), "{} {:?}", state, history);
+                }
+            }
+        }
     }
 }
