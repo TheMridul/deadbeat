@@ -457,7 +457,6 @@ fn an_argument_that_is_not_utf8_fails_with_a_message() {
 }
 
 #[test]
-#[ignore = "bug: home() in src/store.rs takes an empty HOME as the working directory"]
 fn an_empty_home_is_not_the_working_directory() {
     assert_eq!(jobs_seen_from_a_directory_like_a_home(Some("")), Value::Array(vec![]));
 }

@@ -213,7 +213,7 @@ fn acquire(lock: &File, path: &Path) -> Result<(), String> {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    std::env::var_os("HOME").filter(|home| !home.is_empty()).map_or_else(|| "/".into(), PathBuf::from)
 }
 
 /// Six hex digits, enough to tell a handful of jobs apart and short to type.
