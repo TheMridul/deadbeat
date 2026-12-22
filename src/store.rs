@@ -100,11 +100,13 @@ struct File_ {
 
 pub struct Store {
     dir: PathBuf,
+    /// how long to wait for another deadbeat to let go of the lock
+    patience: Duration,
 }
 
 impl Store {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Store { dir: dir.into() }
+        Store { dir: dir.into(), patience: Duration::from_secs(10) }
     }
 
     /// `$DEADBEAT_STATE_DIR`, else `$XDG_STATE_HOME/deadbeat`, else
@@ -164,7 +166,7 @@ impl Store {
             .write(true)
             .open(&lock_path)
             .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-        acquire(&lock, &lock_path)?;
+        acquire(&lock, &lock_path, self.patience)?;
         let mut jobs = self.read()?;
         let result = change(&mut jobs);
         self.save(&jobs)?;
@@ -192,8 +194,8 @@ impl Store {
 
 /// An flock is dropped by the kernel when its holder dies, so unlike a lock
 /// file it can never go stale.
-fn acquire(lock: &File, path: &Path) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+fn acquire(lock: &File, path: &Path, patience: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + patience;
     loop {
         match lock.try_lock() {
             Ok(()) => return Ok(()),
@@ -406,6 +408,68 @@ mod tests {
         let err = store.update(|_| fs::create_dir(store.path()).unwrap()).unwrap_err();
         assert!(err.starts_with("cannot save "), "{err}");
         assert_eq!(names(dir.path()), ["jobs.json", "jobs.lock", "logs"]);
+    }
+
+    /// Checks that an update is refused, before its change is even tried, with
+    /// a message that starts with `why` and names `path`.
+    fn assert_refused(store: &Store, why: &str, path: &Path) {
+        let mut tried = false;
+        let err = store.update(|_| tried = true).unwrap_err();
+        assert!(err.starts_with(&format!("{why} {}", path.display())), "{err}");
+        assert!(!tried);
+    }
+
+    #[test]
+    fn a_state_directory_that_cannot_be_made_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where a directory has to be, which stops even root.
+        fs::write(dir.path().join("file"), "mine").unwrap();
+        let state = dir.path().join("file/deadbeat");
+        assert_refused(&Store::new(&state), "cannot create", &state);
+        assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_opened_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        fs::create_dir(dir.path().join("jobs.lock")).unwrap();
+        assert_refused(&store, "cannot open", &dir.path().join("jobs.lock"));
+        assert_eq!(names(dir.path()), ["jobs.lock", "logs"]);
+    }
+
+    #[test]
+    fn a_lock_another_process_keeps_is_an_error_until_that_process_dies() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(dir.path());
+        store.update(|jobs| jobs.push(Job { id: "a".into(), ..Job::default() })).unwrap();
+        let lock_path = dir.path().join("jobs.lock");
+        let lock = File::open(&lock_path).unwrap();
+        lock.lock().unwrap();
+        // The lock goes with the open file, which only this child has now.
+        let mut holder = std::process::Command::new("sleep").arg("60").stdin(lock).spawn().unwrap();
+
+        store.patience = Duration::from_millis(100);
+        assert_refused(&store, "another deadbeat is holding", &lock_path);
+        // Reading needs no lock, so the jobs can still be listed.
+        assert_eq!(store.load().len(), 1);
+
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        store.patience = Duration::from_secs(10);
+        assert_eq!(store.update(|jobs| jobs.len()), Ok(1));
+    }
+
+    #[test]
+    fn a_temporary_file_that_cannot_be_written_leaves_the_jobs_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.update(|jobs| jobs.push(Job { id: "a".into(), ..Job::default() })).unwrap();
+        let tmp = dir.path().join(format!(".jobs.json.{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        let err = store.update(Vec::clear).unwrap_err();
+        assert!(err.starts_with(&format!("cannot write {}: ", tmp.display())), "{err}");
+        assert_eq!(store.read().unwrap(), [Job { id: "a".into(), ..Job::default() }]);
     }
 
     #[test]
