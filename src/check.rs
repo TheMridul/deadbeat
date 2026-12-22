@@ -70,15 +70,18 @@ pub struct Alerts {
 
 /// Copies the results onto the stored jobs (which may have changed while the
 /// probes ran) and returns the notifications to send. Each one is claimed
-/// here, under the lock, so overlapping checks never both send it.
-pub fn merge(stored: &mut [Job], results: &[Job]) -> Alerts {
+/// here, under the lock, so overlapping checks never both send it. `now` is
+/// the wall clock, read under the lock too.
+pub fn merge(stored: &mut [Job], results: &[Job], now: i64) -> Alerts {
     let mut alerts = Alerts::default();
     for job in stored.iter_mut() {
         let Some(result) = results.iter().find(|r| r.id == job.id) else { continue };
         // A check that overlapped this one, say the panel's and the timer's,
         // may have saved a newer result while this one's probes ran. Taking
         // the older one would undo it, and announce the same change twice.
-        if result.checked < job.checked {
+        // A stored time still to come is no newer check: the clock was set
+        // back, and waiting for it to catch up would silence the job for hours.
+        if result.checked < job.checked && job.checked <= now {
             continue;
         }
         job.state = result.state.clone();
@@ -111,7 +114,7 @@ pub fn merge(stored: &mut [Job], results: &[Job]) -> Alerts {
 /// A notification that fails to show (no desktop session yet, say) is marked
 /// unsent and tried again by the next check.
 pub fn record(store: &Store, results: &[Job], clock: &impl Clock) -> Result<(), String> {
-    let alerts = store.update(|stored| merge(stored, results))?;
+    let alerts = store.update(|stored| merge(stored, results, clock.now()))?;
     let unsent: Vec<&Job> = alerts.new.iter().chain(&alerts.retry).filter(|job| !notify(job)).collect();
     if !unsent.is_empty() {
         store.update(|stored| mark_unsent(stored, &unsent))?;
@@ -197,6 +200,11 @@ fn notify(job: &Job) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A merge long after every check: the clock was never set back.
+    fn merge(stored: &mut [Job], results: &[Job]) -> Alerts {
+        super::merge(stored, results, i64::MAX)
+    }
 
     #[test]
     fn notifications_go_out_once_per_state() {
@@ -466,11 +474,6 @@ mod tests {
         assert_eq!((jobs[1].activity, jobs[1].checked), (60, 80));
     }
 
-    /// A merge with the wall clock at `_now`.
-    fn merge_at(stored: &mut [Job], results: &[Job], _now: i64) -> Alerts {
-        merge(stored, results)
-    }
-
     #[test]
     fn a_clock_set_back_does_not_silence_a_job() {
         // A laptop whose hardware clock keeps local time starts 5.5 hours
@@ -478,11 +481,11 @@ mod tests {
         let ahead = 20_000;
         let mut jobs = vec![Job { checked: 1000 + ahead, ..job("a", "ssh", "running") }];
         let failed = Job { checked: 1300, ..job("a", "ssh", "failed") };
-        assert_eq!(merge_at(&mut jobs, std::slice::from_ref(&failed), 1301).new.len(), 1);
+        assert_eq!(super::merge(&mut jobs, std::slice::from_ref(&failed), 1301).new.len(), 1);
         assert_eq!((jobs[0].state.as_str(), jobs[0].checked), ("failed", 1300));
         // From there on an overlapping check's older result is dropped again.
         let older = Job { checked: 1290, ..job("a", "ssh", "running") };
-        assert_eq!(merge_at(&mut jobs, &[older], 1302).new.len(), 0);
+        assert_eq!(super::merge(&mut jobs, &[older], 1302).new.len(), 0);
         assert_eq!(jobs[0].state, "failed");
     }
 
