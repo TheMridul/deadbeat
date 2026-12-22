@@ -1,9 +1,10 @@
 //! Checking every job at once, and the notifications that come out of it.
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::clock::Clock;
 use crate::probe;
@@ -48,13 +49,13 @@ fn run(command: &probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
 /// Runs a probe, asks it to stop after `limit`, and kills it once a further
 /// `grace` has passed.
 fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i32, Vec<u8>, Vec<u8>) {
-    let limit = limit.as_secs_f64();
+    let started = Instant::now();
     // timeout(1) kills a hung ssh or API call and exits 124; nothing here may
     // prompt, because nobody is there to answer.
     // --kill-after: a probe that ignores TERM would otherwise hold up the
     // whole check, and every other job's notification with it.
     let output = Command::new("timeout")
-        .args([format!("--kill-after={}", grace.as_secs_f64()), limit.to_string()])
+        .args([format!("--kill-after={}", grace.as_secs_f64()), limit.as_secs_f64().to_string()])
         .arg(&command.program)
         .args(&command.args)
         // gh hangs on a locked keyring; with no D-Bus it reads hosts.yml.
@@ -65,9 +66,14 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
         .output();
     match output {
         Ok(output) => {
-            let code = output.status.code().unwrap_or(255);
+            // timeout(1) kills its whole group, itself included, so then it
+            // has no exit code to give. It exits 137 if the probe was gone
+            // before it could. Only the time tells either from a probe that
+            // something else killed.
+            let killed = output.status.signal() == Some(libc::SIGKILL) || output.status.code() == Some(137);
+            let code = if killed && started.elapsed() >= limit { 124 } else { output.status.code().unwrap_or(255) };
             let err = match code {
-                124 => format!("Timed out after {limit} seconds").into_bytes(),
+                124 => format!("Timed out after {} seconds", limit.as_secs_f64()).into_bytes(),
                 127 => format!("{} not found", command.program).into_bytes(),
                 _ => output.stderr,
             };
@@ -419,6 +425,8 @@ mod tests {
             assert_ne!(code, 0, "{signal}");
             assert_eq!((out.as_str(), err.as_str()), ("out\n", "why\n"), "{signal}");
         }
+        // Nor is the code a shell gives for a killed command a timeout.
+        assert_eq!(sh("echo why >&2; exit 137"), (137, String::new(), "why\n".into()));
     }
 
     #[test]
@@ -429,6 +437,10 @@ mod tests {
             let (code, _, err) = text(run_within(&hangs, Duration::from_millis(500), Duration::from_millis(200)));
             assert_eq!((code, err.as_str()), (124, "Timed out after 0.5 seconds"), "{before:?}");
         }
+        // It may also be killed by something else once its time is up.
+        let hangs = script("trap 'kill -KILL $$' TERM; while :; do sleep 0.01; done");
+        let (code, _, err) = text(run_within(&hangs, Duration::from_millis(500), Duration::from_secs(30)));
+        assert_eq!((code, err.as_str()), (124, "Timed out after 0.5 seconds"));
     }
 
     #[test]
