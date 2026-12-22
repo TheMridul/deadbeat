@@ -42,7 +42,9 @@ pub fn remote_path(path: &str) -> String {
 /// The last meaningful line of some output: after the last carriage return
 /// (progress bars), without colour codes, cut to 200 characters.
 pub fn last_line(text: &[u8]) -> String {
-    let text = String::from_utf8_lossy(text);
+    // A log truncated under its writer has a run of NULs, which no argument
+    // to notify-send can hold.
+    let text = String::from_utf8_lossy(text).replace('\0', "");
     for line in text.split('\n').rev() {
         let segment = line.split('\r').rfind(|s| !s.is_empty()).unwrap_or("");
         let cleaned = strip_ansi(segment);
