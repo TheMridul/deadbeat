@@ -1276,6 +1276,24 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_process_waiting_to_be_reaped_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.log"), "saved\n").unwrap();
+        // Not waited for, so once it exits it stays a zombie.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap().contains(") Z ") {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut job = job("ssh", json!({"host": "box", "log": "~/run.log", "pid": child.id()}));
+        let output = through_login_shell("sh", &job, dir.path()).unwrap();
+        child.wait().unwrap();
+        evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("ended", "saved"));
+    }
+
+    #[test]
     fn start_ticks_of_no_process_are_empty() {
         for pid in [0, -1, i64::MIN, 99_999_999, i64::MAX] {
             assert_eq!(start_ticks(pid), "", "{pid}");
