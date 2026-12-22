@@ -163,7 +163,8 @@ pub fn command(job: &Job) -> Option<Command> {
             // target's), whether the process lives, then the log's last lines.
             let script = format!(
                 "f={}; echo; echo {SSH_MARKER}; date +%s; \
-                 if [ -e \"$f\" ]; then stat -L -c %Y \"$f\"; else echo -1; fi; {pid_check}; [ -e \"$f\" ] && tail -n 3 \"$f\"; true",
+                 if [ -e \"$f\" ]; then stat -L -c %Y \"$f\"; else echo -1; fi; \
+                 {pid_check}; [ -e \"$f\" ] && tail -n 3 \"$f\"; true",
                 remote_path(job.text("log"))
             );
             // No shared connection: with ControlPersist the proxy runs in a
