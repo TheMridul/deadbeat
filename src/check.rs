@@ -319,4 +319,204 @@ mod tests {
         assert_eq!(code, 127);
         assert_eq!(String::from_utf8_lossy(&err), "deadbeat-no-such-tool not found");
     }
+
+    /// Clocks stopped at one moment.
+    struct Stopped {
+        now: i64,
+        asleep: i64,
+    }
+
+    impl Clock for Stopped {
+        fn now(&self) -> i64 {
+            self.now
+        }
+
+        fn asleep(&self) -> i64 {
+            self.asleep
+        }
+    }
+
+    fn job(id: &str, kind: &str, state: &str) -> Job {
+        Job { id: id.into(), name: id.into(), kind: kind.into(), state: state.into(), ..Job::default() }
+    }
+
+    fn with_spec(job: Job, spec: serde_json::Value) -> Job {
+        Job { spec: spec.as_object().unwrap().clone(), ..job }
+    }
+
+    fn sh(script: &str) -> (i32, String, String) {
+        let args = vec!["-c".into(), script.into()];
+        let (code, out, err) = run(probe::Command { program: "sh".into(), args });
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn a_program_hands_back_its_code_and_both_outputs() {
+        assert_eq!(sh("echo out; echo why >&2"), (0, "out\n".into(), "why\n".into()));
+        assert_eq!(sh("echo out; echo why >&2; exit 3"), (3, "out\n".into(), "why\n".into()));
+        // timeout(1) answers 124 after killing a program, which printed
+        // nothing about it.
+        assert_eq!(sh("echo half; exit 124"), (124, "half\n".into(), "Timed out after 60 seconds".into()));
+    }
+
+    #[test]
+    fn a_program_killed_by_a_signal_is_a_failed_check() {
+        for signal in ["TERM", "KILL"] {
+            let (code, out, err) = sh(&format!("echo out; echo why >&2; kill -{signal} $$"));
+            assert_ne!(code, 0, "{signal}");
+            assert_eq!((out.as_str(), err.as_str()), ("out\n", "why\n"), "{signal}");
+        }
+    }
+
+    #[test]
+    fn a_program_can_neither_prompt_nor_page() {
+        let (code, out, _) = sh("cat; echo \"[$GH_PROMPT_DISABLED][$AWS_PAGER][$DBUS_SESSION_BUS_ADDRESS]\"");
+        assert_eq!((code, out.as_str()), (0, "[1][][unix:path=/nonexistent]\n"));
+    }
+
+    #[test]
+    fn every_kind_is_checked_in_one_pass_and_keeps_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("job.exit"), "4\n").unwrap();
+        let local = |exit: &str| {
+            let spec = serde_json::json!({"log": "/nonexistent", "exit": dir.path().join(exit), "pid": 0, "ticks": ""});
+            with_spec(job(exit, "local", "running"), spec)
+        };
+        // echo stands in for the kaggle CLI: it repeats the kernel, here a
+        // whole status line.
+        let kaggle = |id: &str, cli: &str, status: &str| {
+            let spec = serde_json::json!({"cli": cli, "kernel": format!("me/k has status \"{status}\"")});
+            with_spec(job(id, "kaggle", "running"), spec)
+        };
+        let later = Job { detail: "as it was".into(), checked: 7, ..job("later", "slurm", "running") };
+        let jobs = vec![
+            kaggle("complete", "echo", "KernelWorkerStatus.COMPLETE"),
+            local("job.exit"),
+            later.clone(),
+            kaggle("no cli", "/nonexistent/kaggle", "KernelWorkerStatus.COMPLETE"),
+            local("no.exit"),
+            kaggle("running", "echo", "KernelWorkerStatus.RUNNING"),
+        ];
+        let checked = probe_all(jobs, &Stopped { now: 5000, asleep: 30 });
+        let summary: Vec<_> =
+            checked.iter().map(|job| (job.id.as_str(), job.state.as_str(), job.detail.as_str(), job.checked)).collect();
+        assert_eq!(
+            summary,
+            [
+                ("complete", "done", "Complete", 5000),
+                ("job.exit", "failed", "Exit code 4", 5000),
+                ("later", "running", "as it was", 7),
+                ("no cli", "unknown", "/nonexistent/kaggle not found", 5000),
+                ("no.exit", "failed", "Stopped without an exit code", 5000),
+                ("running", "running", "Running", 5000),
+            ]
+        );
+        assert_eq!(checked[2], later);
+        assert!(probe_all(Vec::new(), &Stopped { now: 5000, asleep: 0 }).is_empty());
+    }
+
+    #[test]
+    fn a_local_check_reads_the_suspend_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("job.log");
+        std::fs::write(&log, "epoch 1\n").unwrap();
+        let wrote = probe::mtime(&log).unwrap();
+        // This very process stands in for the job's.
+        let pid = i64::from(std::process::id());
+        let spec = serde_json::json!({"log": log, "exit": "", "pid": pid, "ticks": probe::start_ticks(pid)});
+        let running = Job { activity: wrote, suspend_seen: 100, ..with_spec(job("a", "local", "running"), spec) };
+        // An hour since the last line, all but ten minutes of it asleep.
+        let clock = Stopped { now: wrote + 3600, asleep: 100 + 3000 };
+        let checked = &probe_all(vec![running.clone()], &clock)[0];
+        assert_eq!((checked.state.as_str(), checked.suspended, checked.suspend_seen), ("running", 3000, 3100));
+        let clock = Stopped { asleep: 100, ..clock };
+        assert_eq!(probe_all(vec![running], &clock)[0].state, "stalled");
+    }
+
+    #[test]
+    fn a_merge_takes_what_the_check_found_and_nothing_else() {
+        let stored = Job { created: 5, activity: 40, checked: 50, stall_minutes: 9, ..job("a", "ssh", "running") };
+        let untouched = Job { state: "stalled".into(), unsent: "stalled".into(), ..job("b", "ssh", "") };
+        let mut jobs = vec![untouched.clone(), stored.clone()];
+        let found = Job {
+            state: "unknown".into(),
+            detail: "Connection refused".into(),
+            activity: 60,
+            checked: 70,
+            suspended: 3,
+            suspend_seen: 8,
+            ..stored.clone()
+        };
+        // The result also carries what the job looked like when the check
+        // began; none of that may come back over a change made since.
+        let stale = Job {
+            name: "old".into(),
+            stall_minutes: 1,
+            notified: "stalled".into(),
+            unsent: "stalled".into(),
+            ..found.clone()
+        };
+        let alerts = merge(&mut jobs, &[job("gone", "ssh", "failed"), stale]);
+        assert!(alerts.new.is_empty() && alerts.retry.is_empty());
+        // No result for the first job, so nothing about it changes.
+        assert_eq!(jobs, [untouched, found.clone()]);
+
+        // 0 is no known activity, which does not erase the last one known.
+        merge(&mut jobs, &[Job { activity: 0, checked: 80, ..found.clone() }]);
+        assert_eq!((jobs[1].activity, jobs[1].checked), (60, 80));
+    }
+
+    #[test]
+    fn the_next_alert_replaces_one_that_never_showed() {
+        let mut jobs = vec![Job { notified: "stalled".into(), unsent: "stalled".into(), ..job("a", "ssh", "stalled") }];
+        let alerts = merge(&mut jobs, &[job("a", "ssh", "ended")]);
+        assert_eq!((alerts.new.len(), alerts.retry.len()), (1, 0));
+        assert_eq!((jobs[0].notified.as_str(), jobs[0].unsent.as_str()), ("ended", ""));
+        // What is sent is the job as it now stands.
+        assert_eq!(alerts.new, jobs);
+    }
+
+    #[test]
+    fn only_the_jobs_whose_notification_failed_are_marked() {
+        let announced = |id: &str| Job { notified: "done".into(), ..job(id, "git", "done") };
+        let mut jobs = vec![announced("a"), announced("b"), job("c", "git", "done")];
+        // "c" says done but was never announced, so nothing of it was unsent,
+        // and "removed" is no longer stored.
+        mark_unsent(&mut jobs, &[&announced("b"), &announced("c"), &announced("removed")]);
+        let unsent: Vec<_> = jobs.iter().map(|job| job.unsent.as_str()).collect();
+        assert_eq!(unsent, ["", "done", ""]);
+        mark_unsent(&mut jobs, &[]);
+        assert_eq!(jobs[1].unsent, "done");
+    }
+
+    #[test]
+    fn each_alert_has_its_own_title_and_urgency() {
+        for (state, title, urgency) in [
+            ("stalled", "train has stalled", "critical"),
+            ("done", "train is done", "normal"),
+            ("failed", "train failed", "critical"),
+            ("ended", "train has ended", "normal"),
+        ] {
+            assert!(ALERTS.contains(&state));
+            let job = Job { detail: "epoch 3".into(), ..job("train", "ssh", state) };
+            let expected = ["-a", "Deadbeat", "-i", "deadbeat", "-u", urgency, "--", title, "epoch 3"];
+            assert_eq!(notify_args(&job), expected);
+        }
+    }
+
+    #[test]
+    fn only_a_finished_kaggle_run_has_output_to_fetch() {
+        let spec = serde_json::json!({"kernel": "me/train", "cli": "kaggle", "output": "/out"});
+        let fetches = |kind: &str, state: &str| {
+            output_download(&with_spec(job("train", kind, state), spec.clone())).is_some()
+        };
+        for state in ["running", "stalled", "ended", "unknown", ""] {
+            assert!(!fetches("kaggle", state), "{state}");
+        }
+        assert!(fetches("kaggle", "done") && fetches("kaggle", "failed"));
+        // The download itself is a local job, and must not start another.
+        assert!(!fetches("local", "done"));
+        let empty = serde_json::json!({"kernel": "me/train", "cli": "kaggle", "output": ""});
+        assert!(output_download(&with_spec(job("train", "kaggle", "done"), empty)).is_none());
+    }
 }
