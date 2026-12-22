@@ -1533,6 +1533,20 @@ mod tests {
     }
 
     #[test]
+    fn a_local_log_dated_1970_is_stalled_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = alive(dir.path());
+        write_at(&dir.path().join("job.log"), "x\n", 0);
+        evaluate_local(&mut job, 1_800_000_000, 0);
+        assert_eq!(job.state, "stalled");
+        // Nothing at all known about when it last did something.
+        let mut job = Job { created: 0, ..alive(dir.path()) };
+        fs::remove_file(dir.path().join("job.log")).unwrap();
+        evaluate_local(&mut job, 1_800_000_000, 0);
+        assert_eq!(job.state, "running");
+    }
+
+    #[test]
     fn clocks_that_run_backwards_do_not_stall_a_job() {
         let dir = tempfile::tempdir().unwrap();
         let mut job = alive(dir.path());
