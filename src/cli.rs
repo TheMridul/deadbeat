@@ -166,7 +166,7 @@ fn add(o: &Options) -> Result<(), String> {
             let cli = kaggle_cli(o.values.get("kaggle").map(String::as_str))?;
             job.spec = spec(json!({"kernel": kernel, "cli": cli}));
             if let Some(output) = o.values.get("output") {
-                job.spec.insert("output".into(), json!(absolute(output)?));
+                job.spec.insert("output".into(), json!(utf8(&absolute(output)?)?));
             }
         }
         _ => return Err("add takes ssh, ec2, git or kaggle".into()),
@@ -193,14 +193,20 @@ fn add(o: &Options) -> Result<(), String> {
     Ok(())
 }
 
-fn absolute(path: &str) -> Result<PathBuf, String> {
-    std::path::absolute(path).map_err(|e| format!("bad path {path}: {e}"))
+fn absolute(path: impl AsRef<Path>) -> Result<PathBuf, String> {
+    let path = path.as_ref();
+    std::path::absolute(path).map_err(|e| format!("bad path {}: {e}", path.display()))
+}
+
+/// A path as jobs.json can hold it.
+fn utf8(path: &Path) -> Result<String, String> {
+    path.to_str().map(str::to_string).ok_or(format!("{} is not UTF-8", path.display()))
 }
 
 /// The kaggle CLI to check with, as an absolute path, because the timer's
 /// PATH rarely has the virtualenv that holds it: --kaggle if given, else
 /// kaggle on PATH, else ./.venv/bin/kaggle.
-fn kaggle_cli(given: Option<&str>) -> Result<PathBuf, String> {
+fn kaggle_cli(given: Option<&str>) -> Result<String, String> {
     let found = match given {
         Some(path) => Some(absolute(path)?),
         None => std::env::var_os("PATH")
@@ -213,7 +219,7 @@ fn kaggle_cli(given: Option<&str>) -> Result<PathBuf, String> {
     match found {
         // A relative PATH entry such as . gives a relative path, which the
         // timer would resolve against its own directory.
-        Some(path) if path.is_file() => absolute(&path.to_string_lossy()),
+        Some(path) if path.is_file() => utf8(&absolute(path)?),
         Some(path) => Err(format!("no kaggle CLI at {}", path.display())),
         None => Err("cannot find the kaggle CLI; pass --kaggle PATH".into()),
     }
@@ -256,12 +262,11 @@ pub fn start(
     // Also creates the directories.
     let id = store.update(|jobs| unused_id(jobs, &store.log_dir(), store::new_id))?;
     // Absolute, because the shell that writes them runs in `cwd`.
-    let logs = std::path::absolute(store.log_dir()).map_err(|e| format!("bad state directory: {e}"))?;
+    let logs = absolute(store.log_dir())?;
     let log = logs.join(format!("{id}.log"));
     let exit = logs.join(format!("{id}.exit"));
     // Everything that can fail is settled before the command starts, so a
     // failure never leaves it running unwatched.
-    let utf8 = |path: &Path| path.to_str().map(str::to_string).ok_or(format!("{} is not UTF-8", path.display()));
     let (cwd_text, log_text, exit_text) = (utf8(cwd)?, utf8(&log)?, utf8(&exit)?);
 
     // A small shell owns the command so its exit code lands in a file, which
@@ -369,7 +374,7 @@ fn install_skill(o: &Options) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     fs::write(&path, SKILL).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     if o.json {
-        print_json(&json!({"installed": path}));
+        print_json(&json!({"installed": path.to_string_lossy()}));
     } else {
         println!("Installed {}", path.display());
     }
