@@ -811,4 +811,15 @@ mod tests {
         assert_eq!(remote_path("~/a b'c"), r#""$HOME"/'a b'\''c'"#);
         assert_eq!(remote_path("/var/log/x"), "'/var/log/x'");
     }
+
+    #[test]
+    fn nul_bytes_in_a_log_never_reach_the_detail() {
+        // Truncating a log that a job still writes (> job.log, logrotate's
+        // copytruncate) fills the gap with NULs. An argument cannot hold one,
+        // so notify-send could never be run for such a job.
+        assert_eq!(last_line(b"\0\0\0\0step 5\n"), "step 5");
+        // More of them than the cut keeps must not push the text out.
+        assert_eq!(last_line(&[&[0; 300][..], b"step 5\n"].concat()), "step 5");
+        assert_eq!(last_line(b"step 5\n\0\0\0"), "step 5");
+    }
 }
