@@ -277,7 +277,8 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             job.detail = last_line(lines[3..].join("\n").as_bytes());
             // Measure the log's age on the remote clock, then place it on
             // ours, so a skewed remote clock does not look like a stall.
-            let activity = now - (remote_now - mtime);
+            // At least 1: 0 means no activity is known, which is never a stall.
+            let activity = (now - (remote_now - mtime)).max(1);
             if process == "dead" {
                 job.activity = activity;
                 job.state = "ended".into();
