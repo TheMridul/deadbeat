@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use deadbeat::clock::{Clock, System};
 use serde_json::Value;
 
 fn deadbeat(state: &Path, args: &[&str]) -> (bool, Value, String) {
@@ -62,8 +63,13 @@ fn a_command_that_takes_dash_h_still_runs() {
 #[test]
 fn version_answers_every_way_it_is_asked() {
     let dir = tempfile::tempdir().unwrap();
-    let (ok, _, err) = deadbeat(dir.path(), &["--version"]);
-    assert!(ok, "{err}");
+    let text = format!("deadbeat {}\n", env!("CARGO_PKG_VERSION"));
+    let sandbox = Sandbox::new();
+    // Like --help, it runs nothing.
+    for args in [&["--version"][..], &["version"], &["list", "--version"], &["run", "--version", "--", "touch", "x"]] {
+        assert_eq!(finish(&mut sandbox.command(args)), (Some(0), text.clone(), String::new()), "{args:?}");
+    }
+    assert!(!sandbox.path("work/x").exists());
     let (ok, version, _) = deadbeat(dir.path(), &["version", "--json"]);
     assert!(ok);
     assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
@@ -356,6 +362,14 @@ fn wait_for(path: impl AsRef<Path>) -> String {
     }
 }
 
+/// What `kill -s SIGNAL PID` does with the pid that `deadbeat run` prints.
+fn signal_pid(job: &Value, signal: i32) {
+    let pid = libc::pid_t::try_from(job["spec"]["pid"].as_i64().unwrap()).unwrap();
+    assert!(pid > 1);
+    // SAFETY: kill has no memory effects.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+}
+
 #[test]
 fn a_command_keeps_every_variable_it_was_started_with() {
     let sandbox = Sandbox::new();
@@ -421,7 +435,8 @@ fn a_repository_given_as_a_url_is_refused() {
     // GitHub's API has no such repository, so the job would stay unknown and
     // never notify.
     let sandbox = Sandbox::new();
-    for repo in ["https://github.com/me/lab", "git@github.com:me/lab.git", "me/", "/lab", "me/lab/tree", "/"] {
+    for repo in ["https://github.com/me/lab", "git@github.com:me/lab.git", "me/", "/lab", "me/lab/tree", "/", "mé/lab"]
+    {
         let (code, _, err) = finish(&mut sandbox.command(&["add", "git", "--name", "g", "--repo", repo]));
         assert_eq!((code, err.as_str()), (Some(1), "deadbeat: add git needs --repo OWNER/REPO\n"), "{repo}");
     }
@@ -475,6 +490,13 @@ fn add_saves_what_each_kind_needs_with_its_default_stall_time() {
             "box:x",
             5,
         ),
+        // The job itself, in a container.
+        (
+            &["ssh", "--host", "box", "--log", "x", "--pid", "1"],
+            json!({"host": "box", "log": "x", "pid": 1}),
+            "box:x",
+            20,
+        ),
         (&["ec2", "--instance", "i-1"], json!({"instance": "i-1"}), "i-1", 20),
         (&["ec2", "--instance", "i-1", "--region", "r"], json!({"instance": "i-1", "region": "r"}), "i-1", 20),
         (&["git", "--repo", "me/lab"], json!({"repo": "me/lab", "branch": "main"}), "me/lab@main", 180),
@@ -492,7 +514,9 @@ fn add_saves_what_each_kind_needs_with_its_default_stall_time() {
             20,
         ),
     ] {
+        let before = System.now();
         let job = json_of(sandbox.command(&["add", "--name", "n", "--json"]).args(args));
+        assert!((before..=System.now()).contains(&job["created"].as_i64().unwrap()), "{args:?}: {job}");
         assert_eq!((&job["spec"], &job["source"]), (&spec, &json!(source)), "{args:?}");
         assert_eq!(job["stallMinutes"], stall, "{args:?}");
         assert_eq!((&job["kind"], &job["name"], &job["state"]), (&json!(args[0]), &json!("n"), &json!("unknown")));
@@ -690,6 +714,11 @@ fn a_removed_job_keeps_running() {
     assert_eq!((&job["name"], &job["stallMinutes"]), (&Value::from("sh"), &Value::from(20)));
     let kept = json_of(&mut sandbox.command(&["add", "ec2", "--name", "e", "--instance", "i-1", "--json"]));
     let id = job["id"].as_str().unwrap();
+    // As from remove "$ID" when it is not set: only a whole ID is a match.
+    for part in ["", &id[..5]] {
+        let expected = (Some(1), String::new(), format!("deadbeat: no job {part}\n"));
+        assert_eq!(finish(&mut sandbox.command(&["remove", part])), expected);
+    }
     let removed = finish(&mut sandbox.command(&["remove", id]));
     assert_eq!(removed, (Some(0), format!("Stopped watching {id}\n"), String::new()));
     assert_eq!(json_of(&mut sandbox.command(&["list", "--json"])), Value::Array(vec![kept]));
@@ -714,11 +743,60 @@ fn a_job_killed_as_soon_as_run_answers_is_stopped() {
     );
     let job = json_of(&mut sandbox.command(&["run", "--json", "--", "sleep", "5"]));
     wait_for(&paused);
-    let pid = libc::pid_t::try_from(job["spec"]["pid"].as_i64().unwrap()).unwrap();
-    assert!(pid > 1);
-    // SAFETY: kill has no memory effects.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    signal_pid(&job, libc::SIGTERM);
     assert_eq!(wait_for(job["spec"]["exit"].as_str().unwrap()), "143\n");
+}
+
+#[test]
+fn a_command_never_reads_what_is_typed_to_deadbeat() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("typed"), "for someone else\n").unwrap();
+    let typed = std::fs::File::open(sandbox.path("typed")).unwrap();
+    let job = json_of(sandbox.command(&["run", "--json", "--", "cat"]).stdin(typed));
+    assert_eq!(wait_for(job["spec"]["exit"].as_str().unwrap()), "0\n");
+    assert_eq!(std::fs::read_to_string(job["spec"]["log"].as_str().unwrap()).unwrap(), "");
+}
+
+#[test]
+fn a_command_that_lives_through_sigquit_still_leaves_an_exit_code() {
+    // As a JVM does: it prints its threads and carries on. No sleep here,
+    // because SIGQUIT would end that, with a core dump.
+    let sandbox = Sandbox::new();
+    let script = "trap 'echo threads' QUIT; echo ready; until [ -e go ]; do :; done";
+    let job = json_of(&mut sandbox.command(&["run", "--json", "--", "sh", "-c", script]));
+    let [log, exit] = ["log", "exit"].map(|key| job["spec"][key].as_str().unwrap());
+    assert_eq!(wait_for(log), "ready\n");
+    signal_pid(&job, libc::SIGQUIT);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(log).unwrap() == "ready\n" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(sandbox.path("work/go"), "").unwrap();
+    assert_eq!(wait_for(exit), "0\n");
+    assert_eq!(std::fs::read_to_string(log).unwrap(), "ready\nthreads\n");
+}
+
+#[test]
+fn add_and_skill_install_say_what_they_did() {
+    let sandbox = Sandbox::new();
+    let (code, text, err) = finish(&mut sandbox.command(&["add", "ec2", "--name", "my box", "--instance", "i-1"]));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let job = &json_of(&mut sandbox.command(&["list", "--json"]))[0];
+    assert_eq!(text, format!("Watching my box as {}\n", job["id"].as_str().unwrap()));
+    let installed = format!("Installed {}\n", sandbox.path("home/.agents/skills/deadbeat/SKILL.md").display());
+    assert_eq!(finish(&mut sandbox.command(&["skill", "install"])), (Some(0), installed, String::new()));
+}
+
+#[test]
+fn a_check_that_cannot_be_saved_fails() {
+    let sandbox = Sandbox::new();
+    // The jobs file is damaged after it is read and before it is saved.
+    let jobs = sandbox.path("state/jobs.json");
+    sandbox.script("bin/ssh", &format!("echo '{{' > '{}'", jobs.display()));
+    json_of(&mut sandbox.command(&["add", "ssh", "--name", "n", "--host", "box", "--log", "x", "--json"]));
+    let (code, out, err) = finish(&mut sandbox.command(&["check"]));
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert!(err.contains("is damaged"), "{err}");
 }
 
 #[test]
