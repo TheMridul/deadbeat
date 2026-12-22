@@ -428,3 +428,20 @@ fn a_repository_given_as_a_url_is_refused() {
     let job = json_of(&mut sandbox.command(&["add", "git", "--name", "g", "--repo", "my-org/my_lab.js", "--json"]));
     assert_eq!(job["spec"]["repo"], "my-org/my_lab.js");
 }
+
+#[test]
+fn output_nobody_can_read_never_panics() {
+    let sandbox = Sandbox::new();
+    for args in [&["list"][..], &["list", "--json"], &["help"], &["version"], &["skill", "install"]] {
+        // As in deadbeat list | head -1: the reader has gone, which is no error.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let (code, _, err) = finish(sandbox.command(args).stdout(writer));
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{args:?}");
+        // As in deadbeat list > file on a full disk: the output is lost.
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let (code, _, err) = finish(sandbox.command(args).stdout(full));
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(err.starts_with("deadbeat: cannot write the output: "), "{args:?}: {err}");
+    }
+}
