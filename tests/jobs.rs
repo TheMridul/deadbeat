@@ -71,7 +71,10 @@ echo "gh: Not Found (HTTP 404)" >&2; exit 1"#,
     ),
     (
         "kaggle",
-        r#"case "$*" in "kernels status me/train") cat "$replies/kaggle" && exit ;; esac
+        r#"case "$*" in
+  "kernels status me/train") cat "$replies/kaggle" && exit ;;
+  "kernels output me/train -p "*" -o") echo "to $5 from $PWD" && exit ;;
+esac
 echo "Connection reset by peer" >&2; exit 1"#,
     ),
 ];
@@ -128,7 +131,14 @@ impl Machine {
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let script = format!("#!/bin/sh\nreplies=$(dirname \"$0\")/../replies\n{body}\n");
+            // Each also notes its stdin and its library path.
+            let script = format!(
+                r#"#!/bin/sh
+replies=$(dirname "$0")/../replies
+echo "$(readlink /proc/self/fd/0) $LD_LIBRARY_PATH" >"$replies/{name}.given"
+{body}
+"#
+            );
             writer.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
             assert!(writer.wait().unwrap().success());
         }
@@ -831,11 +841,45 @@ fn without_notify_send_a_notification_waits_until_there_is_one() {
 }
 
 /// Watches the stand-in kernel, which has just completed, in this state
-/// directory, with its output to go to `output`.
-fn watch_finished_kernel(machine: &Machine, state: &OsStr, output: &str) {
+/// directory, with its output to go to `output` if that is given.
+fn watch_finished_kernel(machine: &Machine, state: &OsStr, output: Option<&str>) {
     machine.set_reply("kaggle", "me/train has status \"KernelWorkerStatus.COMPLETE\"\n");
-    let mut add = machine.command(&["add", "kaggle", "--name", "kernel", "--kernel", "me/train", "--output", output]);
+    let mut add = machine.command(&["add", "kaggle", "--name", "kernel", "--kernel", "me/train"]);
+    add.args(output.iter().flat_map(|output| ["--output", *output]));
     assert!(add.env("DEADBEAT_STATE_DIR", state).stdout(Stdio::null()).status().unwrap().success());
+}
+
+#[test]
+fn the_output_of_a_finished_kernel_is_fetched_by_a_job_of_its_own() {
+    let machine = Machine::new();
+    // Neither directory exists yet.
+    let output = machine.dir.path().join("runs/today");
+    let output = output.to_str().unwrap();
+    watch_finished_kernel(&machine, machine.dir.path().join("state").as_os_str(), Some(output));
+    assert_eq!(machine.deadbeat_check(), [notification("normal", "kernel is done", "Complete")]);
+
+    let download = Worker { machine: &machine, job: machine.job("kernel output"), orders: None };
+    // A big download says nothing for a long time.
+    assert_eq!((download.job.kind.as_str(), download.job.stall_minutes), ("local", 60));
+    download.wait_for_end();
+    let expected = format!("to {output} from {output}");
+    assert_eq!(machine.deadbeat_check(), [notification("normal", "kernel output is done", &expected)]);
+    assert_eq!(machine.store.read().unwrap().len(), 2);
+}
+
+#[test]
+fn a_check_keeps_its_stdin_and_a_leaked_library_path_to_itself() {
+    let machine = Machine::new();
+    watch_finished_kernel(&machine, machine.dir.path().join("state").as_os_str(), None);
+    // As in a shell loop that reads a list: a probe must not eat the rest.
+    machine.set_reply("list", "one\ntwo\n");
+    let mut check = machine.command(&["check"]);
+    // An AppImage's libraries break the desktop's own notify-send.
+    check.stdin(File::open(machine.reply("list")).unwrap()).env("LD_LIBRARY_PATH", "/nonexistent");
+    check_and_listen(&mut check);
+    let given = |tool: &str| fs::read_to_string(machine.reply(&format!("{tool}.given"))).unwrap();
+    assert_eq!(given("kaggle"), "/dev/null /nonexistent\n");
+    assert_eq!(given("notify-send"), "/dev/null \n");
 }
 
 #[test]
@@ -846,7 +890,7 @@ fn output_with_nowhere_to_go_is_reported_and_holds_up_nothing_else() {
     machine.set_reply("taken", "mine");
     let output = machine.reply("taken").join("out");
     let output = output.to_str().unwrap();
-    watch_finished_kernel(&machine, state.as_os_str(), output);
+    watch_finished_kernel(&machine, state.as_os_str(), Some(output));
     let export = machine.deadbeat_run("export");
     export.exits(0);
 
@@ -870,7 +914,7 @@ fn a_download_that_cannot_start_is_reported_and_not_watched() {
     // its log would go to a path that is not.
     let state = machine.dir.path().join(OsStr::from_bytes(b"st\xffate"));
     let output = machine.dir.path().join("out");
-    watch_finished_kernel(&machine, state.as_os_str(), output.to_str().unwrap());
+    watch_finished_kernel(&machine, state.as_os_str(), Some(output.to_str().unwrap()));
 
     let said = check_and_listen(machine.command(&["check"]).env("DEADBEAT_STATE_DIR", &state));
     assert!(said.contains("deadbeat: cannot fetch the output of kernel: ") && said.contains(" is not UTF-8"), "{said}");
