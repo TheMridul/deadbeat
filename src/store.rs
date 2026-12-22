@@ -183,8 +183,14 @@ impl Store {
         let mut text = serde_json::to_string_pretty(&File_ { jobs: jobs.to_vec() })
             .map_err(|e| e.to_string())?;
         text.push('\n');
-        fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display()))
+        let saved = fs::write(&tmp, text)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
+            .and_then(|()| fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display())));
+        if saved.is_err() {
+            // On a full disk every check would leave another one behind.
+            let _ = fs::remove_file(&tmp);
+        }
+        saved
     }
 }
 
