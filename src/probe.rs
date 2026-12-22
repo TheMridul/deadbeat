@@ -220,7 +220,7 @@ fn parse_iso(text: &str) -> i64 {
 fn mark_activity(job: &mut Job, activity: i64, now: i64) {
     job.activity = activity;
     // Saturating: a huge --stall means never, not an overflow.
-    let quiet = activity > 0 && now - activity > job.stall_minutes.saturating_mul(60);
+    let quiet = activity > 0 && now.saturating_sub(activity) > job.stall_minutes.saturating_mul(60);
     job.state = if quiet { "stalled" } else { "running" }.into();
 }
 
@@ -278,7 +278,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             // Measure the log's age on the remote clock, then place it on
             // ours, so a skewed remote clock does not look like a stall.
             // At least 1: 0 means no activity is known, which is never a stall.
-            let activity = (now - (remote_now - mtime)).max(1);
+            let activity = now.saturating_sub(remote_now.saturating_sub(mtime)).max(1);
             if process == "dead" {
                 job.activity = activity;
                 job.state = "ended".into();
