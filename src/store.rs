@@ -498,7 +498,8 @@ mod tests {
         /// Bytes for jobs.json: noise, JSON pieces in any order, or a good
         /// file cut short, as a full disk or a bad edit leaves it.
         fn contents() -> impl Strategy<Value = Vec<u8>> {
-            let pieces = ["{", "}", "[", "]", ":", ",", r#""jobs""#, r#""id""#, r#""a""#, "null", "1.5", r#""\ud800""#, " "];
+            let pieces =
+                ["{", "}", "[", "]", ":", ",", r#""jobs""#, r#""id""#, r#""a""#, "null", "1.5", r#""\ud800""#, " "];
             let good = r#"{"jobs": [{"id": "a", "spec": {"pid": 1}, "created": 5}]}"#.as_bytes();
             prop_oneof![
                 prop::collection::vec(any::<u8>(), 0..60),
