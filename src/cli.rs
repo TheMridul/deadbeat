@@ -6,6 +6,8 @@ use std::io::{self, ErrorKind, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -338,6 +340,17 @@ pub fn start(
     }
     let child = shell.spawn().map_err(|e| format!("could not start timeout: {e}"))?;
     let pid = i64::from(child.id());
+    // A signal between the trap and the subshell would be lost, and the
+    // command would start all the same. The subshell opens the log once it has
+    // dropped the trap, so nobody learns the pid, or stops the job below,
+    // before that. It takes milliseconds; the limit is for a log that cannot
+    // be opened.
+    for _ in 0..1000 {
+        if log.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
 
     let started = clock.now();
     let job = Job {
@@ -473,7 +486,7 @@ pub fn main(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::*;
 
@@ -651,7 +664,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
             assert!(Instant::now() < deadline, "{what}: not after 10 seconds");
-            std::thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
