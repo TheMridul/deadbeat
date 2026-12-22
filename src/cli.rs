@@ -239,7 +239,7 @@ fn display_command(command: &[String]) -> String {
 
 fn run(o: &Options) -> Result<(), String> {
     let first = o.command.first().ok_or("nothing to run; put the command after --")?;
-    let name = o.values.get("name").unwrap_or(first);
+    let name = o.values.get("name").filter(|name| !name.is_empty()).unwrap_or(first);
     let cwd = std::env::current_dir().map_err(|e| format!("no working directory: {e}"))?;
     let job = start(&Store::open(), name, &o.command, &cwd, o.stall()?.unwrap_or(20), &System)?;
     if o.json {
