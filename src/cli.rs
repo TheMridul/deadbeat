@@ -361,6 +361,7 @@ fn remove(o: &Options) -> Result<(), String> {
 
 fn install_skill(o: &Options) -> Result<(), String> {
     let root = std::env::var_os("DEADBEAT_SKILL_DIR")
+        .filter(|dir| !dir.is_empty())
         .map(Into::into)
         .unwrap_or_else(|| store::home().join(".agents/skills"));
     let dir = root.join("deadbeat");
