@@ -466,6 +466,26 @@ mod tests {
         assert_eq!((jobs[1].activity, jobs[1].checked), (60, 80));
     }
 
+    /// A merge with the wall clock at `_now`.
+    fn merge_at(stored: &mut [Job], results: &[Job], _now: i64) -> Alerts {
+        merge(stored, results)
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_silence_a_job() {
+        // A laptop whose hardware clock keeps local time starts 5.5 hours
+        // ahead, and the first check runs before the network corrects it.
+        let ahead = 20_000;
+        let mut jobs = vec![Job { checked: 1000 + ahead, ..job("a", "ssh", "running") }];
+        let failed = Job { checked: 1300, ..job("a", "ssh", "failed") };
+        assert_eq!(merge_at(&mut jobs, std::slice::from_ref(&failed), 1301).new.len(), 1);
+        assert_eq!((jobs[0].state.as_str(), jobs[0].checked), ("failed", 1300));
+        // From there on an overlapping check's older result is dropped again.
+        let older = Job { checked: 1290, ..job("a", "ssh", "running") };
+        assert_eq!(merge_at(&mut jobs, &[older], 1302).new.len(), 0);
+        assert_eq!(jobs[0].state, "failed");
+    }
+
     #[test]
     fn the_next_alert_replaces_one_that_never_showed() {
         let mut jobs = vec![Job { notified: "stalled".into(), unsent: "stalled".into(), ..job("a", "ssh", "stalled") }];
