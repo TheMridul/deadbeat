@@ -343,11 +343,32 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             if date == 0 {
                 return set(job, "unknown", "Unexpected reply from GitHub");
             }
-            job.detail = message.chars().take(200).collect();
+            job.detail = unescape_tsv(message).trim().chars().take(200).collect();
             mark_activity(job, date, now);
         }
         _ => {}
     }
+}
+
+/// Undoes what jq's @tsv does to a value: \\ for a backslash, and \t, \r and \n.
+fn unescape_tsv(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.clone().next()) {
+            ('\\', Some(next @ ('\\' | 't' | 'r' | 'n'))) => {
+                out.push(match next {
+                    't' => '\t',
+                    'r' => '\r',
+                    'n' => '\n',
+                    _ => '\\',
+                });
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Whether AWS no longer knows the instance: a NotFound error, or a reply
