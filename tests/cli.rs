@@ -460,12 +460,263 @@ fn an_argument_that_is_not_utf8_fails_with_a_message() {
 #[test]
 #[ignore = "bug: home() in src/store.rs takes an empty HOME as the working directory"]
 fn an_empty_home_is_not_the_working_directory() {
+    assert_eq!(jobs_seen_from_a_directory_like_a_home(Some("")), Value::Array(vec![]));
+}
+
+#[test]
+fn add_saves_what_each_kind_needs_with_its_default_stall_time() {
+    use serde_json::json;
     let sandbox = Sandbox::new();
-    // Jobs in the working directory that nothing should find. Only list: the
-    // right answer, /, is no place for a test to write.
+    let cli = sandbox.path("bin/kaggle");
+    let out = sandbox.path("work/out");
+    for (args, spec, source, stall) in [
+        (&["ssh", "--host", "box", "--log", "~/x"][..], json!({"host": "box", "log": "~/x"}), "box:~/x", 20),
+        (
+            &["ssh", "--host", "box", "--log", "x", "--pid", "42", "--stall", "5"],
+            json!({"host": "box", "log": "x", "pid": 42}),
+            "box:x",
+            5,
+        ),
+        (&["ec2", "--instance", "i-1"], json!({"instance": "i-1"}), "i-1", 20),
+        (&["ec2", "--instance", "i-1", "--region", "r"], json!({"instance": "i-1", "region": "r"}), "i-1", 20),
+        (&["git", "--repo", "me/lab"], json!({"repo": "me/lab", "branch": "main"}), "me/lab@main", 180),
+        (
+            &["git", "--repo", "me/lab", "--branch", "a/b", "--stall", "240"],
+            json!({"repo": "me/lab", "branch": "a/b"}),
+            "me/lab@a/b",
+            240,
+        ),
+        (&["kaggle", "--kernel", "me/k"], json!({"kernel": "me/k", "cli": cli}), "me/k", 20),
+        (
+            &["kaggle", "--kernel", "me/k", "--output", "out", "--kaggle", "../bin/kaggle"],
+            json!({"kernel": "me/k", "cli": sandbox.path("work/../bin/kaggle"), "output": out}),
+            "me/k",
+            20,
+        ),
+    ] {
+        let job = json_of(sandbox.command(&["add", "--name", "n", "--json"]).args(args));
+        assert_eq!((&job["spec"], &job["source"]), (&spec, &json!(source)), "{args:?}");
+        assert_eq!(job["stallMinutes"], stall, "{args:?}");
+        assert_eq!((&job["kind"], &job["name"], &job["state"]), (&json!(args[0]), &json!("n"), &json!("unknown")));
+        // Only Kaggle, which reports no progress, starts with a sign of life.
+        let activity = if args[0] == "kaggle" { &job["created"] } else { &json!(0) };
+        assert_eq!(&job["activity"], activity, "{args:?}");
+        // What was printed is what was saved.
+        let jobs = json_of(&mut sandbox.command(&["list", "--json"]));
+        assert_eq!(jobs.as_array().unwrap().last(), Some(&job));
+    }
+}
+
+#[test]
+fn a_bad_command_line_says_what_is_wrong_and_changes_nothing() {
+    let sandbox = Sandbox::new();
+    let ssh = ["add", "ssh", "--host", "box", "--log", "x"];
+    let with = |more: &[&'static str]| [&ssh[..], more].concat();
+    for (args, message) in [
+        (vec!["add"], "add takes ssh, ec2, git or kaggle"),
+        (vec!["add", "slurm", "--name", "n"], "add takes ssh, ec2, git or kaggle"),
+        (vec!["add", "ssh", "--name", "n", "--host", "box"], "add ssh needs --host and --log"),
+        (vec!["add", "ssh", "--name", "n", "--log", "x"], "add ssh needs --host and --log"),
+        (vec!["add", "ssh", "--name", "n", "--log", "x", "--host", ""], "add ssh needs --host and --log"),
+        (with(&["--name", "n", "--pid", "abc"]), "--pid takes a number"),
+        // As from --pid "$(pgrep train)" when nothing matched.
+        (with(&["--name", "n", "--pid", ""]), "--pid takes a number"),
+        (with(&[]), "--name is required"),
+        (with(&["--name", ""]), "--name is required"),
+        (with(&["--name", "n", "--stall", "0"]), "--stall takes a number of minutes"),
+        (with(&["--name"]), "--name needs a value"),
+        (with(&["--nme", "n"]), "unknown option --nme"),
+        (vec!["add", "ec2", "--name", "n"], "add ec2 needs --instance"),
+        (vec!["add", "git", "--name", "n"], "add git needs --repo OWNER/REPO"),
+        (
+            vec!["add", "kaggle", "--name", "n", "--kernel", "k"],
+            "add kaggle needs --kernel OWNER/SLUG, as in kaggle.com/code/OWNER/SLUG",
+        ),
+        (vec!["remove"], "which job? deadbeat remove ID"),
+        (vec!["run"], "nothing to run; put the command after --"),
+        (vec!["run", "touch", "started"], "nothing to run; put the command after --"),
+        (vec!["run", "--"], "nothing to run; put the command after --"),
+        (vec!["run", "--stall", "0", "--", "touch", "started"], "--stall takes a number of minutes"),
+        (vec!["lst"], "unknown command lst; see deadbeat help"),
+        (vec!["skill"], "unknown command skill; see deadbeat help"),
+    ] {
+        // Errors are text on stderr, with --json too.
+        for json in [&[][..], &["--json"]] {
+            let args = [json, &args[..]].concat();
+            let (code, out, err) = finish(&mut sandbox.command(&args));
+            assert_eq!((code, out.as_str(), err), (Some(1), "", format!("deadbeat: {message}\n")), "{args:?}");
+        }
+    }
+    assert!(!sandbox.path("state").exists());
+    assert!(!sandbox.path("work/started").exists());
+}
+
+#[test]
+fn help_goes_to_stdout_when_asked_for_and_to_stderr_when_not() {
+    let sandbox = Sandbox::new();
+    let (code, usage, err) = finish(&mut sandbox.command(&["help"]));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    for command in ["run", "add ssh", "add ec2", "add git", "add kaggle", "list", "check", "remove", "skill install"] {
+        assert!(usage.contains(&format!("\n  deadbeat {command} ")), "{command}");
+    }
+    // Asking for help runs nothing.
+    for args in [&["-h"][..], &["--help"], &["remove", "-h"], &["run", "--help", "--", "touch", "started"]] {
+        assert_eq!(finish(&mut sandbox.command(args)), (Some(0), usage.clone(), String::new()), "{args:?}");
+    }
+    assert!(!sandbox.path("state").exists());
+    assert_eq!(finish(&mut sandbox.command(&[])), (Some(1), String::new(), usage));
+}
+
+#[test]
+fn the_kaggle_cli_is_the_one_on_the_path_else_in_the_virtualenv() {
+    let sandbox = Sandbox::new();
+    // Not /usr/bin: this machine may have a kaggle of its own.
+    let path = format!("{}:{}", sandbox.path("odd").display(), sandbox.path("bin").display());
+    let add = || {
+        let mut add = sandbox.command(&["add", "kaggle", "--name", "k", "--kernel", "me/k", "--json"]);
+        add.env("PATH", &path);
+        add
+    };
+    std::fs::create_dir_all(sandbox.path("work/.venv/bin")).unwrap();
+    sandbox.script("work/.venv/bin/kaggle", "");
+    // A directory of that name is no CLI.
+    std::fs::create_dir_all(sandbox.path("odd/kaggle")).unwrap();
+    assert_eq!(json_of(&mut add())["spec"]["cli"], sandbox.path("bin/kaggle").to_str().unwrap());
+    std::fs::remove_file(sandbox.path("bin/kaggle")).unwrap();
+    let venv = sandbox.path("work/.venv/bin/kaggle");
+    assert_eq!(json_of(&mut add())["spec"]["cli"], venv.to_str().unwrap());
+    assert_eq!(json_of(add().env_remove("PATH"))["spec"]["cli"], venv.to_str().unwrap());
+    std::fs::remove_file(venv).unwrap();
+    let (code, _, err) = finish(&mut add());
+    assert_eq!((code, err.as_str()), (Some(1), "deadbeat: cannot find the kaggle CLI; pass --kaggle PATH\n"));
+}
+
+#[test]
+fn list_shows_each_job_and_touches_nothing() {
+    let sandbox = Sandbox::new();
+    let list = |args: &[&str]| finish(&mut sandbox.command(args));
+    let empty = "No jobs. Add one with deadbeat run or deadbeat add.\n";
+    assert_eq!(list(&["list"]), (Some(0), empty.into(), String::new()));
+    assert_eq!(list(&["list", "--json"]), (Some(0), "[]\n".into(), String::new()));
+    assert!(!sandbox.path("state").exists());
+
+    std::fs::create_dir(sandbox.path("state")).unwrap();
+    let saved = r#"{"jobs": [
+        {"id": "aaaaaa", "name": "loop", "kind": "git", "spec": {"repo": "me/lab", "branch": "b"}, "state": "stalled",
+         "detail": "Tune it"},
+        {"id": "bbbbbb", "name": "box", "kind": "ec2", "spec": {"instance": "i-1"}}]}"#;
+    std::fs::write(sandbox.path("state/jobs.json"), saved).unwrap();
+    let text = "aaaaaa  stalled loop  (me/lab@b)\n        Tune it\nbbbbbb  unknown box  (i-1)\n";
+    assert_eq!(list(&["list"]), (Some(0), text.into(), String::new()));
+    assert_eq!(std::fs::read_to_string(sandbox.path("state/jobs.json")).unwrap(), saved);
+}
+
+#[test]
+fn check_prints_what_it_found_and_notifies() {
+    let sandbox = Sandbox::new();
+    sandbox.script("bin/notify-send", "echo \"$*\" >> \"$0.calls\"; echo noise");
+    sandbox.script("bin/ssh", "echo 'box: Permission denied' >&2; exit 255");
+    sandbox.script("bin/aws", "echo '{\"state\": \"stopped\"}'");
+    let add = |args: &[&str]| {
+        let job = json_of(sandbox.command(&["add", "--json"]).args(args));
+        job["id"].as_str().unwrap().to_string()
+    };
+    let export = add(&["ssh", "--name", "export", "--host", "box", "--log", "x"]);
+    let machine = add(&["ec2", "--name", "machine", "--instance", "i-1"]);
+
+    let (code, text, err) = finish(&mut sandbox.command(&["check"]));
+    assert_eq!(code, Some(0), "{err}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], format!("{export}  unknown export  (box:x)"));
+    assert!(lines[1].contains("Permission denied"), "{text}");
+    assert_eq!(lines[2], format!("{machine}  ended   machine  (i-1)"));
+    assert_eq!(finish(&mut sandbox.command(&["list"])).1, text);
+    // A job whose check failed is not news; the one that ended is, once.
+    let calls = || std::fs::read_to_string(sandbox.path("bin/notify-send.calls")).unwrap();
+    assert_eq!(calls().lines().count(), 1);
+    assert!(calls().contains("machine has ended"), "{}", calls());
+    assert!(err.contains("notified \"machine has ended\""), "{err}");
+
+    // Nothing but JSON on stdout.
+    let jobs = json_of(&mut sandbox.command(&["check", "--json"]));
+    assert_eq!((&jobs[0]["state"], &jobs[1]["state"]), (&Value::from("unknown"), &Value::from("ended")));
+    assert_eq!(json_of(&mut sandbox.command(&["list", "--json"])), jobs);
+    assert_eq!(calls().lines().count(), 1);
+}
+
+#[test]
+fn a_removed_job_keeps_running() {
+    let sandbox = Sandbox::new();
+    let script = "until [ -e go ]; do sleep 0.02; done; echo finished";
+    let job = json_of(&mut sandbox.command(&["run", "--json", "--", "sh", "-c", script]));
+    assert_eq!((&job["name"], &job["stallMinutes"]), (&Value::from("sh"), &Value::from(20)));
+    let kept = json_of(&mut sandbox.command(&["add", "ec2", "--name", "e", "--instance", "i-1", "--json"]));
+    let id = job["id"].as_str().unwrap();
+    let removed = finish(&mut sandbox.command(&["remove", id]));
+    assert_eq!(removed, (Some(0), format!("Stopped watching {id}\n"), String::new()));
+    assert_eq!(json_of(&mut sandbox.command(&["list", "--json"])), Value::Array(vec![kept]));
+    std::fs::write(sandbox.path("work/go"), "").unwrap();
+    assert_eq!(wait_for(job["spec"]["exit"].as_str().unwrap()), "0\n");
+    assert_eq!(wait_for(job["spec"]["log"].as_str().unwrap()), "finished\n");
+}
+
+#[test]
+fn run_says_where_to_look() {
+    let sandbox = Sandbox::new();
+    let (code, text, err) = finish(&mut sandbox.command(&["run", "--name", "greet", "--stall", "3", "--", "true"]));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let job = &json_of(&mut sandbox.command(&["list", "--json"]))[0];
+    let field = |value: &Value| value.as_str().map_or(value.to_string(), String::from);
+    let [id, pid, log] = [&job["id"], &job["spec"]["pid"], &job["spec"]["log"]].map(field);
+    assert_eq!(text, format!("Started greet as {id} (pid {pid})\nLog: {log}\n"));
+    assert_eq!(job["stallMinutes"], 3);
+    wait_for(job["spec"]["exit"].as_str().unwrap());
+}
+
+#[test]
+fn the_environment_chooses_the_state_directory() {
+    // An empty variable counts as unset. Each case keeps its own directory
+    // apart, so a job in the wrong place is seen.
+    for (own, xdg, expected) in [
+        (Some("own"), Some("xdg"), "own"),
+        (Some(""), Some("xdg"), "xdg/deadbeat"),
+        (None, Some("xdg"), "xdg/deadbeat"),
+        (None, Some(""), "home/.local/state/deadbeat"),
+        (Some(""), None, "home/.local/state/deadbeat"),
+    ] {
+        let sandbox = Sandbox::new();
+        let mut add = sandbox.command(&["add", "ec2", "--name", "e", "--instance", "i-1"]);
+        for (key, value) in [("DEADBEAT_STATE_DIR", own), ("XDG_STATE_HOME", xdg)] {
+            match value {
+                None => add.env_remove(key),
+                Some("") => add.env(key, ""),
+                Some(name) => add.env(key, sandbox.path(name)),
+            };
+        }
+        let (code, _, err) = finish(&mut add);
+        assert_eq!(code, Some(0), "{err}");
+        let holders: Vec<_> = ["own", "xdg", "xdg/deadbeat", "home/.local/state/deadbeat", "work"]
+            .into_iter()
+            .filter(|dir| sandbox.path(dir).join("jobs.json").exists())
+            .collect();
+        assert_eq!(holders, [expected], "{own:?} {xdg:?}");
+    }
+}
+
+/// What list finds with this HOME in a directory laid out like a home, whose
+/// jobs it should not take for its own. Only list: with no home the state
+/// directory is under /, no place for a test to write.
+fn jobs_seen_from_a_directory_like_a_home(home: Option<&str>) -> Value {
+    let sandbox = Sandbox::new();
     let planted = sandbox.path("work/.local/state/deadbeat");
     std::fs::create_dir_all(&planted).unwrap();
     std::fs::write(planted.join("jobs.json"), r#"{"jobs": [{"id": "planted"}]}"#).unwrap();
-    let jobs = json_of(sandbox.command(&["list", "--json"]).env_remove("DEADBEAT_STATE_DIR").env("HOME", ""));
-    assert!(!jobs.to_string().contains("planted"), "{jobs}");
+    let mut list = sandbox.command(&["list", "--json"]);
+    list.env_remove("DEADBEAT_STATE_DIR").env_remove("HOME");
+    json_of(list.envs(home.map(|home| ("HOME", home))))
+}
+
+#[test]
+fn without_a_home_the_working_directory_is_not_used() {
+    assert_eq!(jobs_seen_from_a_directory_like_a_home(None), Value::Array(vec![]));
 }
