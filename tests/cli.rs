@@ -445,3 +445,27 @@ fn output_nobody_can_read_never_panics() {
         assert!(err.starts_with("deadbeat: cannot write the output: "), "{args:?}: {err}");
     }
 }
+
+#[test]
+#[ignore = "bug: src/main.rs reads its arguments with std::env::args, which panics"]
+fn an_argument_that_is_not_utf8_fails_with_a_message() {
+    use std::os::unix::ffi::OsStrExt;
+    let sandbox = Sandbox::new();
+    let mut run = sandbox.command(&["run", "--name", "x", "--", "touch"]);
+    let (code, _, err) = finish(run.arg(std::ffi::OsStr::from_bytes(b"caf\xe9")));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.starts_with("deadbeat: ") && err.contains("not UTF-8"), "{err}");
+}
+
+#[test]
+#[ignore = "bug: home() in src/store.rs takes an empty HOME as the working directory"]
+fn an_empty_home_is_not_the_working_directory() {
+    let sandbox = Sandbox::new();
+    // Jobs in the working directory that nothing should find. Only list: the
+    // right answer, /, is no place for a test to write.
+    let planted = sandbox.path("work/.local/state/deadbeat");
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join("jobs.json"), r#"{"jobs": [{"id": "planted"}]}"#).unwrap();
+    let jobs = json_of(sandbox.command(&["list", "--json"]).env_remove("DEADBEAT_STATE_DIR").env("HOME", ""));
+    assert!(!jobs.to_string().contains("planted"), "{jobs}");
+}
