@@ -449,14 +449,15 @@ mod tests {
         // The lock goes with the open file, which only this child has now.
         let mut holder = std::process::Command::new("sleep").arg("60").stdin(lock).spawn().unwrap();
 
-        store.patience = Duration::from_millis(100);
+        let patience = std::mem::replace(&mut store.patience, Duration::from_millis(100));
+        assert_eq!(patience, Duration::from_secs(10));
         assert_refused(&store, "another deadbeat is holding", &lock_path);
         // Reading needs no lock, so the jobs can still be listed.
         assert_eq!(store.load().len(), 1);
 
         holder.kill().unwrap();
         holder.wait().unwrap();
-        store.patience = Duration::from_secs(10);
+        store.patience = patience;
         assert_eq!(store.update(|jobs| jobs.len()), Ok(1));
     }
 
