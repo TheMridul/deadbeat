@@ -697,6 +697,23 @@ mod tests {
     }
 
     #[test]
+    fn starting_a_job_does_not_wait_for_its_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state"));
+        // It takes milliseconds. Any of a few tries will do, for a machine
+        // that is busy during one of them.
+        let quick = (0..5).any(|_| {
+            let begun = Instant::now();
+            let job = start(&store, "x", &strings(&["sleep", "10"]), dir.path(), 20, &Hook(|| 5000)).unwrap();
+            let took = begun.elapsed();
+            // SAFETY: kill has no memory effects; -pid is the job's own session.
+            unsafe { libc::kill(-(job.number("pid") as libc::pid_t), libc::SIGKILL) };
+            took < Duration::from_millis(500)
+        });
+        assert!(quick);
+    }
+
+    #[test]
     fn a_job_that_cannot_be_saved_is_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("state"));
