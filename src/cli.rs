@@ -55,7 +55,7 @@ struct Options {
 
 impl Options {
     fn value(&self, key: &str) -> &str {
-        self.values.get(key).map(String::as_str).unwrap_or("")
+        self.values.get(key).map_or("", String::as_str)
     }
 
     fn stall(&self) -> Result<Option<i64>, String> {
@@ -165,7 +165,7 @@ fn add(o: &Options) -> Result<(), String> {
             if !owner_and_name(o.value("repo")) {
                 return Err("add git needs --repo OWNER/REPO".into());
             }
-            let branch = o.values.get("branch").map(String::as_str).unwrap_or("main");
+            let branch = o.values.get("branch").map_or("main", String::as_str);
             job.spec = spec(json!({"repo": o.value("repo"), "branch": branch}));
             job.stall_minutes = 180;
         }
@@ -308,7 +308,7 @@ pub fn start(
         });
     }
     let child = shell.spawn().map_err(|e| format!("could not start sh: {e}"))?;
-    let pid = child.id() as i64;
+    let pid = i64::from(child.id());
 
     let started = clock.now();
     let job = Job {
@@ -380,8 +380,7 @@ fn remove(o: &Options) -> Result<(), String> {
 fn install_skill(o: &Options) -> Result<(), String> {
     let root = std::env::var_os("DEADBEAT_SKILL_DIR")
         .filter(|dir| !dir.is_empty())
-        .map(Into::into)
-        .unwrap_or_else(|| store::home().join(".agents/skills"));
+        .map_or_else(|| store::home().join(".agents/skills"), PathBuf::from);
     let dir = root.join("deadbeat");
     let path = dir.join("SKILL.md");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -442,7 +441,7 @@ mod tests {
     use super::*;
 
     fn strings(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
+        items.iter().map(ToString::to_string).collect()
     }
 
     #[test]

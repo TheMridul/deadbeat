@@ -110,17 +110,13 @@ impl Store {
     /// `$DEADBEAT_STATE_DIR`, else `$XDG_STATE_HOME/deadbeat`, else
     /// `~/.local/state/deadbeat`.
     pub fn open() -> Self {
-        let dir = match std::env::var_os("DEADBEAT_STATE_DIR").filter(|d| !d.is_empty()) {
-            Some(dir) => PathBuf::from(dir),
-            None => {
-                let state = std::env::var_os("XDG_STATE_HOME")
-                    .filter(|d| !d.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home().join(".local/state"));
-                state.join("deadbeat")
-            }
-        };
-        Store::new(dir)
+        if let Some(dir) = std::env::var_os("DEADBEAT_STATE_DIR").filter(|d| !d.is_empty()) {
+            return Store::new(dir);
+        }
+        let state = std::env::var_os("XDG_STATE_HOME")
+            .filter(|d| !d.is_empty())
+            .map_or_else(|| home().join(".local/state"), PathBuf::from);
+        Store::new(state.join("deadbeat"))
     }
 
     pub fn path(&self) -> PathBuf {
@@ -202,7 +198,7 @@ fn acquire(lock: &File, path: &Path) -> Result<(), String> {
         match lock.try_lock() {
             Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(50))
+                thread::sleep(Duration::from_millis(50));
             }
             Err(TryLockError::WouldBlock) => {
                 return Err(format!("another deadbeat is holding {}", path.display()));
@@ -219,7 +215,7 @@ pub fn home() -> PathBuf {
 /// Six hex digits, enough to tell a handful of jobs apart and short to type.
 pub fn new_id() -> String {
     let random = RandomState::new().build_hasher().finish();
-    format!("{:06x}", 0x100000 + random % 0xEFFFFF)
+    format!("{:06x}", 0x10_0000 + random % 0xEF_FFFF)
 }
 
 #[cfg(test)]
@@ -270,7 +266,7 @@ mod tests {
         let err = store.update(|jobs| jobs.push(Job { id: "b".into(), ..Job::default() })).unwrap_err();
         assert!(err.contains("is damaged"), "{err}");
         assert_eq!(fs::read_to_string(store.path()).unwrap(), damaged);
-        assert!(store.load().is_empty());
+        assert_eq!(store.load(), Vec::<Job>::new());
     }
 
     #[test]
@@ -543,7 +539,7 @@ mod tests {
                         prop_assert_eq!(&store.load()[..jobs.len()], &jobs[..]);
                     }
                     Err(message) => {
-                        prop_assert!(store.load().is_empty());
+                        prop_assert_eq!(store.load(), Vec::<Job>::new());
                         prop_assert_eq!(updated, Err(message));
                         prop_assert_eq!(fs::read(store.path()).unwrap(), bytes);
                     }

@@ -15,7 +15,7 @@ pub struct System;
 
 impl Clock for System {
     fn now(&self) -> i64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
     }
 
     /// The boot-time clock counts suspend and the monotonic one does not.
@@ -23,7 +23,7 @@ impl Clock for System {
         let read = |clock| {
             let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             // SAFETY: clock_gettime only writes the timespec it is given.
-            unsafe { libc::clock_gettime(clock, &mut time) };
+            unsafe { libc::clock_gettime(clock, &raw mut time) };
             time.tv_sec
         };
         (read(libc::CLOCK_BOOTTIME) - read(libc::CLOCK_MONOTONIC)).max(0)

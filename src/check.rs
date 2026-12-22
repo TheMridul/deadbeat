@@ -25,7 +25,7 @@ pub fn probe_all(mut jobs: Vec<Job>, clock: &(impl Clock + Sync)) -> Vec<Job> {
             .iter()
             .enumerate()
             .filter_map(|(index, job)| probe::command(job).map(|command| (index, command)))
-            .map(|(index, command)| (index, scope.spawn(move || (run(command), clock.now()))))
+            .map(|(index, command)| (index, scope.spawn(move || (run(&command), clock.now()))))
             .collect();
         let (now, asleep) = (clock.now(), clock.asleep());
         for job in jobs.iter_mut().filter(|job| job.kind == "local") {
@@ -40,7 +40,7 @@ pub fn probe_all(mut jobs: Vec<Job>, clock: &(impl Clock + Sync)) -> Vec<Job> {
     jobs
 }
 
-fn run(command: probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
+fn run(command: &probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
     // timeout(1) kills a hung ssh or API call and exits 124; nothing here may
     // prompt, because nobody is there to answer.
     // --kill-after: a probe that ignores TERM would otherwise hold up the
@@ -246,7 +246,7 @@ mod tests {
         // A job removed while the probes ran is not brought back.
         let mut empty: Vec<Job> = Vec::new();
         assert_eq!(merge(&mut empty, &[result]).new.len(), 0);
-        assert!(empty.is_empty());
+        assert_eq!(empty, []);
     }
 
     #[test]
@@ -293,7 +293,7 @@ mod tests {
         // The next check claims the retry once; an overlapping one gets none.
         let alerts = merge(&mut jobs, std::slice::from_ref(&stalled));
         assert_eq!((alerts.new.len(), alerts.retry.len()), (0, 1));
-        assert!(jobs[0].unsent.is_empty());
+        assert_eq!(jobs[0].unsent, "");
         assert_eq!(merge(&mut jobs, std::slice::from_ref(&stalled)).retry.len(), 0);
 
         // Failed again, and a failed check in between: still owed.
@@ -305,13 +305,13 @@ mod tests {
         // Back to running, the unsent stall is stale and dropped.
         mark_unsent(&mut jobs, &[&stalled]);
         merge(&mut jobs, std::slice::from_ref(&stored));
-        assert!(jobs[0].unsent.is_empty());
+        assert_eq!(jobs[0].unsent, "");
 
         // A job that moved on before the failure is marked is left alone.
         let alerts = merge(&mut jobs, std::slice::from_ref(&stalled));
         merge(&mut jobs, &[Job { state: "done".into(), ..stored }]);
         mark_unsent(&mut jobs, &[&alerts.new[0]]);
-        assert!(jobs[0].unsent.is_empty());
+        assert_eq!(jobs[0].unsent, "");
     }
 
     #[test]
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn a_missing_program_is_named() {
-        let (code, _, err) = run(probe::Command { program: "deadbeat-no-such-tool".into(), args: vec![] });
+        let (code, _, err) = run(&probe::Command { program: "deadbeat-no-such-tool".into(), args: vec![] });
         assert_eq!(code, 127);
         assert_eq!(String::from_utf8_lossy(&err), "deadbeat-no-such-tool not found");
     }
@@ -371,7 +371,7 @@ mod tests {
 
     fn sh(script: &str) -> (i32, String, String) {
         let args = vec!["-c".into(), script.into()];
-        let (code, out, err) = run(probe::Command { program: "sh".into(), args });
+        let (code, out, err) = run(&probe::Command { program: "sh".into(), args });
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 

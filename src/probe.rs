@@ -138,7 +138,7 @@ pub fn start_ticks(pid: i64) -> String {
     // from the last ')'. Start time is field 22, the 20th after it.
     let Some(close) = stat.rfind(')') else { return String::new() };
     let fields: Vec<&str> = stat.get(close + 2..).unwrap_or("").split(' ').collect();
-    if matches!(fields.first(), Some(&"Z") | Some(&"X")) {
+    if matches!(fields.first(), Some(&("Z" | "X"))) {
         return String::new();
     }
     fields.get(19).unwrap_or(&"").to_string()
@@ -146,7 +146,7 @@ pub fn start_ticks(pid: i64) -> String {
 
 /// The command that checks a remote job. None for a local job.
 pub fn command(job: &Job) -> Option<Command> {
-    let owned = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let owned = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
     match job.kind.as_str() {
         "ssh" => {
             let pid = job.number("pid");
@@ -216,7 +216,7 @@ pub fn command(job: &Job) -> Option<Command> {
 }
 
 fn parse_iso(text: &str) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(text.trim()).map(|t| t.timestamp()).unwrap_or(0)
+    chrono::DateTime::parse_from_rfc3339(text.trim()).map_or(0, |t| t.timestamp())
 }
 
 fn mark_activity(job: &mut Job, activity: i64, now: i64) {
@@ -261,7 +261,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             let lines: Vec<&str> = text.split('\n').skip_while(|line| line.trim() != SSH_MARKER).skip(1).collect();
             let host = job.text("host").to_string();
             let number = |index: usize| lines.get(index).and_then(|line| line.trim().parse::<i64>().ok());
-            let process = lines.get(2).map(|line| line.trim()).unwrap_or("");
+            let process = lines.get(2).map_or("", |line| line.trim());
             let (Some(remote_now), Some(mtime)) = (number(0), number(1)) else {
                 return set(job, "unknown", format!("Unexpected reply from {host}"));
             };
@@ -374,7 +374,7 @@ fn unescape_tsv(text: &str) -> String {
     out
 }
 
-/// Whether AWS no longer knows the instance: a NotFound error, or a reply
+/// Whether AWS no longer knows the instance: a `NotFound` error, or a reply
 /// whose query found no reservation and printed null.
 fn instance_gone(code: i32, out: &[u8], err: &[u8]) -> bool {
     String::from_utf8_lossy(err).contains("InvalidInstanceID.NotFound")
@@ -384,7 +384,7 @@ fn instance_gone(code: i32, out: &[u8], err: &[u8]) -> bool {
 fn tail(path: &str, bytes: u64) -> Vec<u8> {
     let mut out = Vec::new();
     if let Ok(mut file) = File::open(path) {
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let size = file.metadata().map_or(0, |m| m.len());
         if size > bytes {
             let _ = file.seek(SeekFrom::Start(size - bytes));
         }
@@ -499,7 +499,7 @@ mod tests {
     fn local_job_stalls_when_its_log_goes_quiet() {
         let dir = tempfile::tempdir().unwrap();
         let mut job = local(dir.path());
-        let pid = std::process::id() as i64;
+        let pid = i64::from(std::process::id());
         job.spec.insert("pid".into(), json!(pid));
         job.spec.insert("ticks".into(), json!(start_ticks(pid)));
         let log = dir.path().join("job.log");
@@ -517,7 +517,7 @@ mod tests {
     fn time_spent_suspended_is_not_a_stall() {
         let dir = tempfile::tempdir().unwrap();
         let mut job = local(dir.path());
-        let pid = std::process::id() as i64;
+        let pid = i64::from(std::process::id());
         job.spec.insert("pid".into(), json!(pid));
         job.spec.insert("ticks".into(), json!(start_ticks(pid)));
         let log = dir.path().join("job.log");
@@ -555,7 +555,7 @@ mod tests {
     fn a_job_from_before_suspend_tracking_starts_counting_at_its_first_check() {
         let dir = tempfile::tempdir().unwrap();
         let mut job = local(dir.path());
-        let pid = std::process::id() as i64;
+        let pid = i64::from(std::process::id());
         job.spec.insert("pid".into(), json!(pid));
         job.spec.insert("ticks".into(), json!(start_ticks(pid)));
         fs::write(dir.path().join("job.log"), "x\n").unwrap();
@@ -580,9 +580,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut job = local(dir.path());
         let mut child = std::process::Command::new("sleep").arg("0.2").spawn().unwrap();
-        let pid = child.id() as i64;
+        let pid = i64::from(child.id());
         let ticks = start_ticks(pid);
-        assert!(!ticks.is_empty());
+        assert_ne!(ticks, "");
         job.spec.insert("pid".into(), json!(pid));
         job.spec.insert("ticks".into(), json!(ticks));
         // Not reaped yet, so it lingers in /proc as a zombie.
