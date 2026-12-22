@@ -701,6 +701,41 @@ mod tests {
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "loss 0.4"));
     }
 
+    /// Runs the script of an ssh job the way sshd does, through the user's
+    /// login shell. None where that shell is not installed.
+    fn through_login_shell(shell: &str, job: &Job, home: &Path) -> Option<std::process::Output> {
+        let script = command(job).unwrap().args.pop().unwrap();
+        let mut command = std::process::Command::new(shell);
+        // This machine's fish configuration is not part of the test.
+        command.args(if shell == "fish" { &["--no-config", "-c"][..] } else { &["-c"] });
+        match command.arg(script).env("HOME", home).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && shell != "sh" => None,
+            output => Some(output.unwrap()),
+        }
+    }
+
+    const LOGIN_SHELLS: [&str; 3] = ["sh", "bash", "fish"];
+
+    #[test]
+    fn ssh_script_runs_in_every_login_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let names =
+            ["run.log", "two  words.log", "it's.log", r"a\'b\\c\", "\"$HOME\" `id`.log", "two\nlines", "-n", "~"];
+        for name in names {
+            fs::write(dir.path().join(name), format!("last of {name:?}\n")).unwrap();
+            for path in [format!("~/{name}"), dir.path().join(name).to_str().unwrap().to_string()] {
+                for shell in LOGIN_SHELLS {
+                    let mut job = job("ssh", json!({"host": "box", "log": path, "pid": std::process::id()}));
+                    let Some(output) = through_login_shell(shell, &job, dir.path()) else { continue };
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    assert!(text.lines().any(|line| line == SSH_MARKER), "{shell} {path:?}: {output:?}");
+                    evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+                    assert_eq!((job.state.as_str(), job.detail), ("running", format!("last of {name:?}")), "{shell}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn ssh_script_follows_a_symlinked_log_and_sees_other_users_processes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1529,6 +1564,20 @@ mod tests {
                     _ => text.clone(),
                 };
                 prop_assert_eq!(through_sh(&remote_path(&text)), expected);
+            }
+
+            #[test]
+            fn a_log_with_any_name_is_found_through_any_login_shell(text in shell_text(), in_home in any::<bool>()) {
+                let name = format!("x{}", text.replace('/', "|"));
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join(&name), "step 9\n").unwrap();
+                let path = if in_home { format!("~/{name}") } else { dir.path().join(&name).to_str().unwrap().into() };
+                for shell in LOGIN_SHELLS {
+                    let mut job = job("ssh", json!({"host": "box", "log": path}));
+                    let Some(output) = through_login_shell(shell, &job, dir.path()) else { continue };
+                    evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+                    prop_assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"), "{}", shell);
+                }
             }
 
             #[test]
