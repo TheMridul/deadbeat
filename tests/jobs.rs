@@ -603,6 +603,10 @@ fn log_of(worker: &Worker) -> String {
 fn killing_the_pid_of_a_job_stops_its_command() {
     let machine = Machine::new();
     for (name, signal, code) in [("term", libc::SIGTERM, 143), ("int", libc::SIGINT, 130), ("hup", libc::SIGHUP, 129)] {
+        // A script that runs the tests with & ignores SIGINT in them, and nohup
+        // SIGHUP, and a job would inherit that.
+        // SAFETY: the default action runs no code of ours.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
         let command = ["sh", "-c", "echo $$; exec sleep 300"].map(String::from);
         let job = machine.launch(name, 20, &command, None);
         wait_until("the command says its pid", || log_of(&job).ends_with('\n'));
