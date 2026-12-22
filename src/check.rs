@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::Duration;
 
 use crate::clock::Clock;
 use crate::probe;
@@ -41,12 +42,19 @@ pub fn probe_all(mut jobs: Vec<Job>, clock: &(impl Clock + Sync)) -> Vec<Job> {
 }
 
 fn run(command: &probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
+    run_within(command, Duration::from_secs(60), Duration::from_secs(10))
+}
+
+/// Runs a probe, asks it to stop after `limit`, and kills it once a further
+/// `grace` has passed.
+fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i32, Vec<u8>, Vec<u8>) {
+    let limit = limit.as_secs_f64();
     // timeout(1) kills a hung ssh or API call and exits 124; nothing here may
     // prompt, because nobody is there to answer.
     // --kill-after: a probe that ignores TERM would otherwise hold up the
     // whole check, and every other job's notification with it.
     let output = Command::new("timeout")
-        .args(["--kill-after=10", "60"])
+        .args([format!("--kill-after={}", grace.as_secs_f64()), limit.to_string()])
         .arg(&command.program)
         .args(&command.args)
         // gh hangs on a locked keyring; with no D-Bus it reads hosts.yml.
@@ -59,7 +67,7 @@ fn run(command: &probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
         Ok(output) => {
             let code = output.status.code().unwrap_or(255);
             let err = match code {
-                124 => b"Timed out after 60 seconds".to_vec(),
+                124 => format!("Timed out after {limit} seconds").into_bytes(),
                 127 => format!("{} not found", command.program).into_bytes(),
                 _ => output.stderr,
             };
@@ -369,10 +377,30 @@ mod tests {
         Job { spec: spec.as_object().unwrap().clone(), ..job }
     }
 
-    fn sh(script: &str) -> (i32, String, String) {
-        let args = vec!["-c".into(), script.into()];
-        let (code, out, err) = run(&probe::Command { program: "sh".into(), args });
+    fn script(script: &str) -> probe::Command {
+        probe::Command { program: "sh".into(), args: vec!["-c".into(), script.into()] }
+    }
+
+    fn text((code, out, err): (i32, Vec<u8>, Vec<u8>)) -> (i32, String, String) {
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn sh(line: &str) -> (i32, String, String) {
+        text(run(&script(line)))
+    }
+
+    #[test]
+    fn a_probe_gets_60_seconds_and_10_more_to_stop() {
+        // The probe's parent is timeout(1), so this is what really runs.
+        let (_, out, _) = sh(r"tr '\0' ' ' </proc/$PPID/cmdline");
+        assert!(out.starts_with("timeout --kill-after=10 60 sh -c "), "{out}");
+    }
+
+    #[test]
+    fn a_probe_that_stops_when_asked_to_has_timed_out() {
+        let hangs = script("echo half; echo why >&2; exec sleep 60");
+        let (code, _, err) = text(run_within(&hangs, Duration::from_millis(500), Duration::from_secs(30)));
+        assert_eq!((code, err.as_str()), (124, "Timed out after 0.5 seconds"));
     }
 
     #[test]
