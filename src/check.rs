@@ -653,6 +653,8 @@ mod tests {
     }
 
     mod properties {
+        use std::cmp::Ordering;
+
         use super::*;
         use proptest::prelude::*;
 
@@ -679,9 +681,10 @@ mod tests {
 
         #[derive(Clone, Debug)]
         enum Event {
-            /// A check saves what it found: for each job, a state and how
-            /// long ago its answer came, or nothing for a job it did not know.
-            Save { after: i64, found: Vec<Option<(&'static str, i64)>> },
+            /// A check saves what it found: how far the clock moved, and for
+            /// each job, a state and how long ago its answer came, or nothing
+            /// for a job it did not know.
+            Save { clock: i64, found: Vec<Option<(&'static str, i64)>> },
             /// The oldest check still notifying is done, and which of its
             /// notifications showed.
             Notified([bool; 3]),
@@ -690,33 +693,61 @@ mod tests {
         }
 
         fn event() -> impl Strategy<Value = Event> {
+            let clock = prop_oneof![
+                9 => 0..40_i64,
+                // The clock is corrected, by seconds or by a time zone.
+                1 => -60..0_i64,
+                1 => -20_000..0_i64,
+            ];
             let found = prop::collection::vec(prop::option::weighted(0.9, (state(), 0..60_i64)), IDS.len());
             prop_oneof![
-                8 => (0..40_i64, found).prop_map(|(after, found)| Event::Save { after, found }),
+                8 => (clock, found).prop_map(|(clock, found)| Event::Save { clock, found }),
                 6 => any::<[bool; 3]>().prop_map(Event::Notified),
                 1 => (0..IDS.len()).prop_map(Event::Remove),
             ]
+        }
+
+        /// What the user is owed about one job.
+        #[derive(Clone)]
+        struct Model {
+            /// the state it was last known to be in
+            state: &'static str,
+            /// whether the notification for that state failed to show, and
+            /// nobody has tried it again since
+            owed: bool,
+        }
+
+        impl Model {
+            /// Whether a check that finds the job in `state` has to announce
+            /// that as new, and whether it has to try a notification again.
+            fn finds(&mut self, state: &'static str) -> (bool, bool) {
+                // A failed check says nothing about the job.
+                if state == "unknown" {
+                    return (false, false);
+                }
+                let new = state != self.state;
+                let again = !new && self.owed;
+                *self = Model { state, owed: false };
+                (new && ALERTS.contains(&state), again)
+            }
         }
 
         proptest! {
             #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..ProptestConfig::default() })]
 
             #[test]
-            fn overlapping_checks_announce_each_stretch_once(events in prop::collection::vec(event(), 1..60)) {
-                let mut now = 1000;
+            fn overlapping_checks_announce_each_change_once_and_again_until_it_shows(
+                events in prop::collection::vec(event(), 1..60),
+            ) {
+                let mut now = 1_000_000;
                 let mut stored: Vec<Job> = IDS.iter().map(|id| job(id, "ssh", "running")).collect();
-                // For each job: the states of the results that were not out of
-                // date, how often it was announced, and the states whose
-                // notification failed since then and was not tried again.
-                let mut history = [const { Vec::new() }; IDS.len()];
-                let mut announced = [0; IDS.len()];
-                let mut owed = [const { Vec::<String>::new() }; IDS.len()];
+                let mut models = [const { Model { state: "running", owed: false } }; IDS.len()];
                 let mut notifying = std::collections::VecDeque::new();
                 let index = |job: &Job| IDS.iter().position(|id| *id == job.id).unwrap();
                 for event in events {
                     match event {
-                        Event::Save { after, found } => {
-                            now += after;
+                        Event::Save { clock, found } => {
+                            now += clock;
                             let results: Vec<Job> = IDS
                                 .iter()
                                 .zip(&found)
@@ -726,36 +757,36 @@ mod tests {
                             let before = stored.clone();
                             let alerts = super::super::merge(&mut stored, &results, now);
 
-                            let ids = |jobs: &[Job]| jobs.iter().map(|job| job.id.clone()).collect::<Vec<_>>();
-                            prop_assert_eq!(ids(&stored), ids(&before));
+                            // The jobs to announce, in the order they are stored.
+                            let (mut new, mut again) = (Vec::new(), Vec::new());
+                            prop_assert_eq!(stored.len(), before.len());
                             for (job, before) in stored.iter().zip(&before) {
-                                prop_assert!(job.checked >= before.checked);
-                                match results.iter().find(|result| result.id == job.id) {
-                                    // In the same second, an ending is the newer of the two.
-                                    Some(result)
-                                        if result.checked == before.checked
-                                            && is_over(&before.state)
-                                            && ["running", "stalled"].contains(&result.state.as_str()) =>
-                                    {
-                                        prop_assert_eq!(job, before);
+                                let result = results.iter().find(|result| result.id == before.id);
+                                let taken = result.filter(|result| {
+                                    let alive = ["running", "stalled"].contains(&result.state.as_str());
+                                    match result.checked.cmp(&before.checked) {
+                                        Ordering::Greater => true,
+                                        // In the same second, an ending is the newer of the two.
+                                        Ordering::Equal => !(alive && is_over(&before.state)),
+                                        // Out of date, unless the time it is compared with never was.
+                                        Ordering::Less => before.checked > now,
                                     }
-                                    Some(result) if result.checked >= before.checked => {
-                                        prop_assert_eq!((&job.state, job.checked), (&result.state, result.checked));
-                                        history[index(job)].push(found[index(job)].unwrap().0);
-                                    }
-                                    _ => prop_assert_eq!(job, before),
-                                }
+                                });
+                                let Some(result) = taken else {
+                                    prop_assert_eq!(job, before);
+                                    continue;
+                                };
+                                prop_assert_eq!(
+                                    (&job.id, &job.state, job.checked),
+                                    (&before.id, &result.state, result.checked)
+                                );
+                                let which = index(job);
+                                let (is_new, is_again) = models[which].finds(found[which].unwrap().0);
+                                new.extend(is_new.then(|| job.clone()));
+                                again.extend(is_again.then(|| job.clone()));
                             }
-                            for job in &alerts.new {
-                                announced[index(job)] += 1;
-                                // Whatever failed before was about a state now over.
-                                owed[index(job)].clear();
-                            }
-                            for job in &alerts.retry {
-                                let owed = &mut owed[index(job)];
-                                prop_assert!(owed.contains(&job.state), "{} retried without a failure", job.state);
-                                owed.retain(|state| *state != job.state);
-                            }
+                            prop_assert_eq!(&alerts.new, &new);
+                            prop_assert_eq!(&alerts.retry, &again);
                             notifying.push_back([alerts.new, alerts.retry].concat());
                         }
                         Event::Notified(shown) => {
@@ -763,22 +794,13 @@ mod tests {
                             let unsent: Vec<&Job> = alerts.iter().filter(|job| !shown[index(job)]).collect();
                             mark_unsent(&mut stored, &unsent);
                             for job in unsent {
-                                owed[index(job)].push(job.state.clone());
-                                // Unless the job is gone or has moved on, it will be retried.
-                                let current = stretches(&history[index(job)]).last().map(|(state, _)| *state);
-                                if let Some(stored) = stored.iter().find(|stored| stored.id == job.id)
-                                    && current == Some(job.state.as_str())
-                                {
-                                    prop_assert_eq!(&stored.unsent, &job.state);
-                                }
+                                // Once the job has moved on, its old news is not owed.
+                                let model = &mut models[index(job)];
+                                model.owed |= model.state == job.state;
                             }
                         }
                         Event::Remove(which) => stored.retain(|job| job.id != IDS[which]),
                     }
-                }
-                for (history, announced) in history.iter().zip(announced) {
-                    let alerts = stretches(history).iter().filter(|(state, _)| ALERTS.contains(state)).count();
-                    prop_assert_eq!(announced, alerts, "{:?}", history);
                 }
             }
 
