@@ -198,7 +198,13 @@ pub fn command(job: &Job) -> Option<Command> {
             program: "gh".into(),
             args: vec![
                 "api".into(),
-                format!("repos/{}/commits/{}", job.text("repo"), job.text("branch")),
+                // The only characters a branch name may hold that a URL reads as
+                // something else.
+                format!(
+                    "repos/{}/commits/{}",
+                    job.text("repo"),
+                    job.text("branch").replace('%', "%25").replace('#', "%23")
+                ),
                 "--jq".into(),
                 r#"[.commit.committer.date, (.commit.message|split("\n")[0])]|@tsv"#.into(),
             ],
