@@ -761,6 +761,10 @@ fn a_command_never_reads_what_is_typed_to_deadbeat() {
 fn a_command_that_lives_through_sigquit_still_leaves_an_exit_code() {
     // As a JVM does: it prints its threads and carries on. No sleep here,
     // because SIGQUIT would end that, with a core dump.
+    // A script that runs the tests with & ignores SIGQUIT in them, and a shell
+    // cannot trap a signal it was started ignoring.
+    // SAFETY: the default action runs no code of ours.
+    unsafe { libc::signal(libc::SIGQUIT, libc::SIG_DFL) };
     let sandbox = Sandbox::new();
     let script = "trap 'echo threads' QUIT; echo ready; until [ -e go ]; do :; done";
     let job = json_of(&mut sandbox.command(&["run", "--json", "--", "sh", "-c", script]));
