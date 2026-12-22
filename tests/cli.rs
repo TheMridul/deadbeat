@@ -528,6 +528,10 @@ fn a_bad_command_line_says_what_is_wrong_and_changes_nothing() {
         (with(&["--name"]), "--name needs a value"),
         (with(&["--nme", "n"]), "unknown option --nme"),
         (vec!["add", "ec2", "--name", "n"], "add ec2 needs --instance"),
+        // As from --region "$REGION" when it is not set. Any other region or
+        // branch would be a guess, and an empty one fails every check.
+        (vec!["add", "ec2", "--name", "n", "--instance", "i-1", "--region", ""], "--region needs a value"),
+        (vec!["add", "git", "--name", "n", "--repo", "me/lab", "--branch", ""], "--branch needs a value"),
         (vec!["add", "git", "--name", "n"], "add git needs --repo OWNER/REPO"),
         (
             vec!["add", "kaggle", "--name", "n", "--kernel", "k"],
