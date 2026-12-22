@@ -375,3 +375,12 @@ fn a_relative_state_directory_still_works_from_another_directory() {
     assert_eq!(wait_for(exit), "0\n");
     assert_eq!(wait_for(sandbox.path("work/out/result.txt")), "fetched\n");
 }
+
+#[test]
+fn an_empty_skill_directory_variable_counts_as_unset() {
+    let sandbox = Sandbox::new();
+    let (code, _, err) = finish(sandbox.command(&["skill", "install"]).env("DEADBEAT_SKILL_DIR", ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(sandbox.path("home/.agents/skills/deadbeat/SKILL.md").exists());
+    assert_eq!(std::fs::read_dir(sandbox.path("work")).unwrap().count(), 0);
+}
