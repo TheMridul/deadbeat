@@ -28,6 +28,23 @@ pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// Quotes a word for whatever shell a remote user logs in with. fish reads a
+/// backslash inside single quotes as an escape and sh does not, so every
+/// backslash goes outside them, where both read two as one.
+fn login_shell_quote(text: &str) -> String {
+    let mut out = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\\') {
+            out += "'\\";
+            out.push(c);
+            out.push('\'');
+        } else {
+            out.push(c);
+        }
+    }
+    out + "'"
+}
+
 /// A path for a remote shell, keeping a leading ~/ working.
 pub fn remote_path(path: &str) -> String {
     if path == "~" {
@@ -173,7 +190,8 @@ pub fn command(job: &Job) -> Option<Command> {
             // -- so a host such as -oProxyCommand=... is never read as an option.
             let mut args = owned(&["-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "--"]);
             args.push(job.text("host").into());
-            args.push(script);
+            // The login shell may be fish, which cannot read this script.
+            args.push(format!("sh -c {}", login_shell_quote(&script)));
             Some(Command { program: "ssh".into(), args })
         }
         "ec2" => {
