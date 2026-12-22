@@ -682,7 +682,14 @@ mod tests {
         assert_eq!((job.created, job.activity, job.suspend_seen), (5000, 5000, 77));
         assert_eq!(job.text("cwd"), work.to_str().unwrap());
         assert_ne!(job.text("ticks"), "");
-        assert_eq!(job.text("ticks"), probe::start_ticks(job.number("pid")));
+        let pid = job.number("pid");
+        assert_eq!(job.text("ticks"), probe::start_ticks(pid));
+        // Its own session, so that it has no terminal to lose, and no limit on
+        // how long it may take.
+        // SAFETY: getsid has no memory effects.
+        assert_eq!(i64::from(unsafe { libc::getsid(pid as libc::pid_t) }), pid);
+        let running = fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap();
+        assert!(running.starts_with("timeout\x000\0sh\0"), "{running:?}");
         fs::write(work.join("go"), "").unwrap();
         wait_until("an exit code", || fs::read_to_string(job.text("exit")).is_ok_and(|code| code == "4\n"));
         // Both streams, from the directory asked for.
@@ -702,7 +709,8 @@ mod tests {
             fs::write(store.path(), "{").unwrap();
             5000
         });
-        let command = strings(&["sh", "-c", "echo $$ > pid; exec sleep 30"]);
+        // Ignores SIGHUP, as under nohup.
+        let command = strings(&["sh", "-c", "trap '' HUP; echo $$ > pid; exec sleep 30"]);
         assert!(message(start(&store, "x", &command, dir.path(), 20, &clock)).contains("is damaged"));
         wait_until("the command stopping", || probe::start_ticks(pid().unwrap()).is_empty());
     }
