@@ -62,6 +62,10 @@ pub fn remote_path(path: &str) -> String {
 /// The last meaningful line of some output: after the last carriage return
 /// (progress bars), without colour codes, cut to 200 characters.
 pub fn last_line(text: &[u8]) -> String {
+    // The end of a long log may start inside a character, which leaves up to
+    // three bytes that are no use without the first.
+    let cut = text.iter().take(3).take_while(|byte| (0x80..0xc0).contains(*byte)).count();
+    let text = &text[cut..];
     // A log truncated under its writer has a run of NULs, which no argument
     // to notify-send can hold.
     let text = String::from_utf8_lossy(text).replace('\0', "");
@@ -288,11 +292,16 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
 
     match job.kind.as_str() {
         "ssh" => {
-            let text = String::from_utf8_lossy(out);
-            let lines: Vec<&str> = text.split('\n').skip_while(|line| line.trim() != SSH_MARKER).skip(1).collect();
+            // Kept as bytes, so last_line can see where the log was cut.
+            let lines: Vec<&[u8]> = out
+                .split(|byte| *byte == b'\n')
+                .skip_while(|line| line.trim_ascii() != SSH_MARKER.as_bytes())
+                .skip(1)
+                .collect();
+            let text = |index: usize| lines.get(index).map_or("", |line| str::from_utf8(line).unwrap_or("").trim());
+            let number = |index: usize| text(index).parse::<i64>().ok();
+            let process = text(2);
             let host = job.text("host").to_string();
-            let number = |index: usize| lines.get(index).and_then(|line| line.trim().parse::<i64>().ok());
-            let process = lines.get(2).map_or("", |line| line.trim());
             let (Some(remote_now), Some(mtime)) = (number(0), number(1)) else {
                 return set(job, "unknown", format!("Unexpected reply from {host}"));
             };
@@ -307,7 +316,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
                 }
                 return set(job, "unknown", format!("Log not found on {host}"));
             }
-            job.detail = last_line(lines[3..].join("\n").as_bytes());
+            job.detail = last_line(&lines[3..].join(&b'\n'));
             // Measure the log's age on the remote clock, then place it on
             // ours, so a skewed remote clock does not look like a stall.
             // At least 1: 0 means no activity is known, which is never a stall.
