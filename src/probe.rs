@@ -63,7 +63,8 @@ fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric) {
+        let charset = chars.get(i + 1) == Some(&'(') && chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric);
+        if chars[i] == '\x1b' && charset {
             i += 3;
             continue;
         }
