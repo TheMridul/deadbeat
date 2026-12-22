@@ -437,6 +437,8 @@ pub fn main(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     fn strings(items: &[&str]) -> Vec<String> {
@@ -475,5 +477,255 @@ mod tests {
         let jobs = [Job { id: "aaaaaa".into(), ..Job::default() }];
         let mut candidates = ["aaaaaa", "bbbbbb", "cccccc"].into_iter().map(String::from);
         assert_eq!(unused_id(&jobs, dir.path(), || candidates.next().unwrap()), "cccccc");
+    }
+
+    fn message<T>(result: Result<T, String>) -> String {
+        result.err().expect("an error")
+    }
+
+    #[test]
+    fn every_valued_option_keeps_its_value_as_typed() {
+        for option in VALUED {
+            // A value may look like an option, or be the double dash, as
+            // getopt has it.
+            for value in ["x", "", "--json", "-h", "--"] {
+                let o = parse(&strings(&["add", option, value, "ssh"])).unwrap();
+                assert_eq!(o.values.get(&option[2..]).map(String::as_str), Some(value), "{option}");
+                assert_eq!(o.positional, ["add", "ssh"], "{option} {value}");
+                assert!(!o.json && !o.help && o.command.is_empty(), "{option} {value}");
+            }
+            assert_eq!(message(parse(&strings(&["add", option]))), format!("{option} needs a value"));
+        }
+    }
+
+    #[test]
+    fn the_last_of_a_repeated_option_counts() {
+        let o = parse(&strings(&["run", "--name", "a", "--stall", "x", "--name", "b", "--stall", "5"])).unwrap();
+        assert_eq!((o.value("name"), o.stall()), ("b", Ok(Some(5))));
+    }
+
+    #[test]
+    fn an_unknown_option_is_named() {
+        assert_eq!(message(parse(&strings(&["list", "--jsn"]))), "unknown option --jsn");
+        // Values come as the next argument only.
+        assert_eq!(message(parse(&strings(&["run", "--name=x", "--", "ls"]))), "unknown option --name=x");
+    }
+
+    #[test]
+    fn json_and_help_count_on_either_side_of_the_command() {
+        for args in [["--json", "list"], ["list", "--json"]] {
+            let o = parse(&strings(&args)).unwrap();
+            assert!(o.json);
+            assert_eq!(o.positional, ["list"]);
+        }
+        for args in [["-h", "list"], ["list", "--help"]] {
+            assert!(parse(&strings(&args)).unwrap().help);
+        }
+    }
+
+    #[test]
+    fn a_double_dash_alone_leaves_no_command() {
+        let o = parse(&strings(&["--"])).unwrap();
+        assert!(o.positional.is_empty() && o.command.is_empty());
+        // Only the first one splits.
+        assert_eq!(parse(&strings(&["run", "--", "--", "x", "--"])).unwrap().command, ["--", "x", "--"]);
+    }
+
+    #[test]
+    fn a_stall_time_is_a_whole_number_of_minutes_from_one() {
+        let stall = |text: &str| parse(&strings(&["run", "--stall", text])).unwrap().stall();
+        assert_eq!(parse(&[]).unwrap().stall(), Ok(None));
+        assert_eq!(stall("1"), Ok(Some(1)));
+        assert_eq!(stall("9223372036854775807"), Ok(Some(i64::MAX)));
+        for bad in ["0", "-1", "", " 5", "5m", "1.5", "9223372036854775808", "-9223372036854775809"] {
+            assert_eq!(stall(bad), Err("--stall takes a number of minutes".into()), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_in_json_has_its_stored_fields_and_its_source() {
+        let spec = spec(json!({"host": "box", "log": "x"}));
+        let job = Job { id: "a".into(), kind: "ssh".into(), spec, ..Job::default() };
+        let mut value = job_json(&job);
+        assert_eq!(value.as_object_mut().unwrap().remove("source"), Some(json!("box:x")));
+        // Nothing else is added, lost or renamed: it reads back as the job.
+        assert_eq!(value, serde_json::to_value(&job).unwrap());
+    }
+
+    #[test]
+    fn a_word_a_shell_would_change_is_quoted() {
+        let shown = |word: &str| display_command(&strings(&[word]));
+        assert_eq!(shown(""), "''");
+        assert_eq!(shown("it's"), r"'it'\''s'");
+        assert_eq!(shown("say \"hi\""), "'say \"hi\"'");
+        assert_eq!(shown("a\nb"), "'a\nb'");
+        assert_eq!(shown("~/x"), "'~/x'");
+        assert_eq!(shown("café"), "'café'");
+        assert_eq!(shown("--lr=1e-3,50%"), "--lr=1e-3,50%");
+        assert_eq!(display_command(&[]), "");
+    }
+
+    #[test]
+    fn a_leftover_log_or_exit_file_rules_an_id_out() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("aaaaaa.log"), "").unwrap();
+        fs::write(dir.path().join("bbbbbb.exit"), "").unwrap();
+        fs::write(dir.path().join("cccccc.txt"), "").unwrap();
+        let mut candidates = ["aaaaaa", "bbbbbb", "cccccc"].into_iter().map(String::from);
+        assert_eq!(unused_id(&[], dir.path(), || candidates.next().unwrap()), "cccccc");
+        // No log directory yet, and nothing taken: the first will do.
+        assert_eq!(unused_id(&[], &dir.path().join("none"), || "dddddd".into()), "dddddd");
+    }
+
+    #[test]
+    fn a_relative_path_is_taken_from_the_working_directory() {
+        assert_eq!(absolute("/a/b").unwrap(), Path::new("/a/b"));
+        assert_eq!(absolute("a/b").unwrap(), std::env::current_dir().unwrap().join("a/b"));
+        assert!(message(absolute("")).starts_with("bad path "));
+    }
+
+    #[test]
+    fn a_kaggle_cli_given_by_path_must_be_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("kaggle");
+        let given = cli.to_str().unwrap();
+        assert_eq!(message(kaggle_cli(Some(given))), format!("no kaggle CLI at {given}"));
+        fs::create_dir(&cli).unwrap();
+        assert_eq!(message(kaggle_cli(Some(given))), format!("no kaggle CLI at {given}"));
+        fs::remove_dir(&cli).unwrap();
+        fs::write(&cli, "").unwrap();
+        assert_eq!(kaggle_cli(Some(given)).unwrap(), given);
+        assert!(message(kaggle_cli(Some(""))).starts_with("bad path "));
+    }
+
+    /// A clock that runs `now` whenever it is read.
+    struct Hook<F>(F);
+
+    impl<F: Fn() -> i64> Clock for Hook<F> {
+        fn now(&self) -> i64 {
+            self.0()
+        }
+
+        fn asleep(&self) -> i64 {
+            77
+        }
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}: not after 10 seconds");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_started_job_is_saved_with_all_a_check_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state"));
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        // Waits, so that it is still alive to be compared with /proc.
+        let script = "until [ -e go ]; do sleep 0.02; done; pwd; echo oops >&2; exit 4";
+        let job = start(&store, "wait", &strings(&["sh", "-c", script]), &work, 7, &Hook(|| 5000)).unwrap();
+        assert_eq!(store.load(), std::slice::from_ref(&job));
+        assert_eq!((job.kind.as_str(), job.state.as_str(), job.stall_minutes), ("local", "running", 7));
+        assert_eq!((job.created, job.activity, job.suspend_seen), (5000, 5000, 77));
+        assert_eq!(job.text("cwd"), work.to_str().unwrap());
+        assert!(!job.text("ticks").is_empty());
+        assert_eq!(job.text("ticks"), probe::start_ticks(job.number("pid")));
+        fs::write(work.join("go"), "").unwrap();
+        wait_until("an exit code", || fs::read_to_string(job.text("exit")).is_ok_and(|code| code == "4\n"));
+        // Both streams, from the directory asked for.
+        assert_eq!(fs::read_to_string(job.text("log")).unwrap(), format!("{}\noops\n", work.display()));
+    }
+
+    #[test]
+    fn a_job_that_cannot_be_saved_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state"));
+        let pid_file = dir.path().join("pid");
+        let pid = || fs::read_to_string(&pid_file).ok().and_then(|text| text.strip_suffix('\n')?.parse::<i64>().ok());
+        // The clock is read once the command runs and before the job is
+        // saved, which is when the jobs file gets damaged.
+        let clock = Hook(|| {
+            wait_until("the command's pid", || pid().is_some());
+            fs::write(store.path(), "{").unwrap();
+            5000
+        });
+        let command = strings(&["sh", "-c", "echo $$ > pid; exec sleep 30"]);
+        assert!(message(start(&store, "x", &command, dir.path(), 20, &clock)).contains("is damaged"));
+        wait_until("the command stopping", || probe::start_ticks(pid().unwrap()).is_empty());
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// No regression files, and fewer cases for tests that start a shell.
+        fn cases(cases: u32) -> ProptestConfig {
+            ProptestConfig { cases, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        /// Any argument, often one that means something to deadbeat.
+        fn argument() -> impl Strategy<Value = String> {
+            let known = ["--", "--json", "--help", "-h", "--version", "--name", "--stall", "--log", "run", "-", "---"];
+            prop_oneof![prop::sample::select(known.to_vec()).prop_map(String::from), any::<String>()]
+        }
+
+        /// Arguments that parse, none of them a double dash that splits.
+        fn before_the_split() -> impl Strategy<Value = Vec<String>> {
+            let group = prop_oneof![
+                prop::sample::select(vec!["--json", "-h", "--version", "run", "-x", ""]).prop_map(|s| strings(&[s])),
+                (prop::sample::select(VALUED.to_vec()), argument())
+                    .prop_map(|(option, value)| vec![option.into(), value]),
+            ];
+            prop::collection::vec(group, 0..6).prop_map(|groups| groups.concat())
+        }
+
+        proptest! {
+            #![proptest_config(cases(512))]
+
+            #[test]
+            fn any_arguments_parse_or_fail_with_a_message(args in prop::collection::vec(argument(), 0..10)) {
+                if let Err(message) = parse(&args) {
+                    prop_assert!(!message.is_empty());
+                }
+            }
+
+            #[test]
+            fn everything_after_the_split_is_the_command(
+                before in before_the_split(),
+                command in prop::collection::vec(argument(), 0..6),
+            ) {
+                let alone = parse(&before).unwrap();
+                prop_assert!(alone.command.is_empty());
+                let o = parse(&[&before[..], &["--".into()], &command[..]].concat()).unwrap();
+                prop_assert_eq!(o.command, command);
+                // And it changes nothing about what came before.
+                prop_assert_eq!((o.positional, o.values), (alone.positional, alone.values));
+                prop_assert_eq!((o.json, o.help), (alone.json, alone.help));
+            }
+        }
+
+        proptest! {
+            #![proptest_config(cases(64))]
+
+            #[test]
+            fn a_displayed_command_pastes_back_as_the_same_words(
+                words in prop::collection::vec(
+                    prop_oneof!["[^\0]{0,6}", "[a-z~$`'\"\\\\ \n*?!#&;|<>(){}\\[\\]=:,-]{0,8}"],
+                    1..6,
+                ),
+            ) {
+                let output = Command::new("sh")
+                    .args(["-c", &format!(r"printf '%s\0' {}", display_command(&words))])
+                    .output()
+                    .unwrap();
+                prop_assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                let expected: String = words.iter().map(|word| format!("{word}\0")).collect();
+                prop_assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+            }
+        }
     }
 }
