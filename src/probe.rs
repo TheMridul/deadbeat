@@ -922,4 +922,19 @@ mod tests {
         evaluate(&mut job, 0, b"@deadbeat\n-9223372036854775808\n5\nalive\n", b"", 5000);
         assert_eq!(job.state, "running");
     }
+
+    #[test]
+    fn a_write_after_the_clock_steps_back_forgets_the_sleep_before_it() {
+        let (hour, minute) = (3600, 60);
+        let wrote = 1_800_000_000;
+        let mut job = Job { activity: wrote, suspend_seen: 0, ..Job::default() };
+        // Two hours asleep since the write.
+        track_suspend(&mut job, wrote, wrote + 2 * hour + minute, 2 * hour);
+        assert_eq!(job.suspended, 2 * hour);
+        // The clock was three hours fast and is corrected, then the job writes
+        // again: an earlier time than before, but a new write all the same.
+        let wrote = wrote - hour;
+        track_suspend(&mut job, wrote, wrote + minute, 2 * hour);
+        assert_eq!(job.suspended, 0);
+    }
 }
