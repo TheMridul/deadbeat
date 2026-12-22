@@ -854,4 +854,12 @@ mod tests {
         evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"));
     }
+
+    #[test]
+    fn a_branch_name_is_not_cut_at_a_hash() {
+        // gh reads the path as a URL: everything from # on is dropped, so
+        // fix/#12 would ask for the branch fix/, and a % starts an escape.
+        let job = job("git", json!({"repo": "o/r", "branch": "fix/#12-50%-slower"}));
+        assert_eq!(command(&job).unwrap().args[1], "repos/o/r/commits/fix/%2312-50%25-slower");
+    }
 }
