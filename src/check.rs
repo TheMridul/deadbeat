@@ -10,6 +10,11 @@ use crate::store::{Job, Store};
 
 const ALERTS: [&str; 4] = ["stalled", "done", "failed", "ended"];
 
+/// Whether a job in this state is over.
+fn is_over(state: &str) -> bool {
+    matches!(state, "done" | "failed" | "ended")
+}
+
 /// Probes every job: local ones directly, remote ones in parallel, each with
 /// a 60-second limit. Returns the jobs with their new states.
 pub fn probe_all(mut jobs: Vec<Job>, clock: &(impl Clock + Sync)) -> Vec<Job> {
@@ -87,6 +92,12 @@ pub fn merge(stored: &mut [Job], results: &[Job], now: i64) -> Alerts {
         // A stored time still to come is no newer check: the clock was set
         // back, and waiting for it to catch up would silence the job for hours.
         if result.checked < job.checked && job.checked <= now {
+            continue;
+        }
+        // Within one second the times cannot tell which came first, but a job
+        // seen both alive and over was seen alive first.
+        let alive = matches!(result.state.as_str(), "running" | "stalled");
+        if result.checked == job.checked && is_over(&job.state) && alive {
             continue;
         }
         job.state = result.state.clone();
@@ -670,6 +681,14 @@ mod tests {
                             for (job, before) in stored.iter().zip(&before) {
                                 prop_assert!(job.checked >= before.checked);
                                 match results.iter().find(|result| result.id == job.id) {
+                                    // In the same second, an ending is the newer of the two.
+                                    Some(result)
+                                        if result.checked == before.checked
+                                            && is_over(&before.state)
+                                            && ["running", "stalled"].contains(&result.state.as_str()) =>
+                                    {
+                                        prop_assert_eq!(job, before);
+                                    }
                                     Some(result) if result.checked >= before.checked => {
                                         prop_assert_eq!((&job.state, job.checked), (&result.state, result.checked));
                                         history[index(job)].push(found[index(job)].unwrap().0);
