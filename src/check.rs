@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
+use crate::clock::Clock;
 use crate::probe;
 use crate::store::{Job, Store};
 
@@ -11,19 +12,20 @@ const ALERTS: [&str; 4] = ["stalled", "done", "failed", "ended"];
 
 /// Probes every job: local ones directly, remote ones in parallel, each with
 /// a 60-second limit. Returns the jobs with their new states.
-pub fn probe_all(mut jobs: Vec<Job>, now: i64) -> Vec<Job> {
+pub fn probe_all(mut jobs: Vec<Job>, clock: &impl Clock) -> Vec<Job> {
     let handles: Vec<_> = jobs
         .iter()
         .enumerate()
         .filter_map(|(index, job)| probe::command(job).map(|command| (index, command)))
         .map(|(index, command)| (index, thread::spawn(move || run(command))))
         .collect();
+    let (now, asleep) = (clock.now(), clock.asleep());
     for job in jobs.iter_mut().filter(|job| job.kind == "local") {
-        probe::evaluate_local(job, now);
+        probe::evaluate_local(job, now, asleep);
     }
     for (index, handle) in handles {
         let (code, out, err) = handle.join().unwrap_or((255, Vec::new(), b"probe crashed".to_vec()));
-        probe::evaluate(&mut jobs[index], code, &out, &err, crate::now());
+        probe::evaluate(&mut jobs[index], code, &out, &err, clock.now());
     }
     jobs
 }
@@ -108,7 +110,7 @@ pub fn merge(stored: &mut [Job], results: &[Job]) -> Alerts {
 /// finishes here, so a job is announced once even when two checks overlap.
 /// A notification that fails to show (no desktop session yet, say) is marked
 /// unsent and tried again by the next check.
-pub fn record(store: &Store, results: &[Job]) -> Result<(), String> {
+pub fn record(store: &Store, results: &[Job], clock: &impl Clock) -> Result<(), String> {
     let alerts = store.update(|stored| merge(stored, results))?;
     let unsent: Vec<&Job> = alerts.new.iter().chain(&alerts.retry).filter(|job| !notify(job)).collect();
     if !unsent.is_empty() {
@@ -121,7 +123,7 @@ pub fn record(store: &Store, results: &[Job]) -> Result<(), String> {
             // announced like anything else.
             let started = std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("cannot create {dir}: {e}"))
-                .and_then(|()| crate::start(store, &name, &command, Path::new(&dir), 60));
+                .and_then(|()| crate::cli::start(store, &name, &command, Path::new(&dir), 60, clock));
             if let Err(message) = started {
                 eprintln!("deadbeat: cannot fetch the output of {}: {message}", job.name);
             }
