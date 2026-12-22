@@ -361,3 +361,17 @@ fn a_command_keeps_every_variable_it_was_started_with() {
     wait_for(job["spec"]["exit"].as_str().unwrap());
     assert_eq!(wait_for(job["spec"]["log"].as_str().unwrap()), "debug mine\n");
 }
+
+#[test]
+fn a_relative_state_directory_still_works_from_another_directory() {
+    // The download runs in the output directory, where a log path relative to
+    // this one leads nowhere.
+    let sandbox = Sandbox::new();
+    let add = ["add", "kaggle", "--name", "k", "--kernel", "me/k", "--output", "out"];
+    assert_eq!(finish(sandbox.command(&add).env("DEADBEAT_STATE_DIR", "state")).0, Some(0));
+    let jobs = json_of(sandbox.command(&["check", "--json"]).env("DEADBEAT_STATE_DIR", "state"));
+    let exit = Path::new(jobs[1]["spec"]["exit"].as_str().unwrap());
+    assert!(exit.starts_with(sandbox.path("work/state/logs")), "{}", exit.display());
+    assert_eq!(wait_for(exit), "0\n");
+    assert_eq!(wait_for(sandbox.path("work/out/result.txt")), "fetched\n");
+}
