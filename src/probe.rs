@@ -408,13 +408,13 @@ fn exit_code(path: &str) -> Option<i32> {
 fn track_suspend(job: &mut Job, activity: i64, now: i64, asleep: i64) {
     let slept = if job.suspend_seen < 0 { 0 } else { (asleep - job.suspend_seen).max(0) };
     job.suspend_seen = asleep;
-    // Not only a later one: the clock may have been set back in between.
-    if activity != job.activity {
-        // The log was written some time since the last check, and only the
-        // part of this check's sleep after that write can count.
-        job.suspended = slept.min((now - activity).max(0));
-    } else {
+    if activity == job.activity {
         job.suspended += slept;
+    } else {
+        // The log was written some time since the last check, and only the
+        // part of this check's sleep after that write can count. An earlier
+        // time is a new write too: the clock may have been set back.
+        job.suspended = slept.min((now - activity).max(0));
     }
 }
 
@@ -962,7 +962,7 @@ mod tests {
 
         // The ssh ages are on the remote clock, here an hour behind ours.
         let mut job = ssh();
-        evaluate(&mut job, 0, format!("@deadbeat\n{}\n{wrote}\n-\n", edge).as_bytes(), b"", edge + 3600);
+        evaluate(&mut job, 0, format!("@deadbeat\n{edge}\n{wrote}\n-\n").as_bytes(), b"", edge + 3600);
         assert_eq!(job.state, "running");
         evaluate(&mut job, 0, format!("@deadbeat\n{}\n{wrote}\n-\n", edge + 1).as_bytes(), b"", edge + 3601);
         assert_eq!(job.state, "stalled");
@@ -1351,7 +1351,8 @@ mod tests {
         /// Text for a shell, rich in what a shell treats specially. No NUL,
         /// which no argument can hold.
         fn shell_text() -> impl Strategy<Value = String> {
-            let special = prop::sample::select(vec!["'", "\"", "\\", "$HOME", "`id`", "\n", " ", "~/", "~", "*", "-", "!", ";"]);
+            let special = ["'", "\"", "\\", "$HOME", "`id`", "\n", " ", "~/", "~", "*", "-", "!", ";"];
+            let special = prop::sample::select(special.to_vec());
             prop::collection::vec(prop_oneof![special.prop_map(String::from), "[^\0]{0,4}"], 0..8)
                 .prop_map(|pieces| pieces.concat())
         }
@@ -1421,7 +1422,7 @@ mod tests {
                 pieces in prop::collection::vec(("[a-zé\\[;0-9]{1,6}", "\x1b\\[[0-?]{0,8}[ -/]{0,2}[@-~]"), 1..20),
                 before in "[a-z\n\r]{0,20}",
             ) {
-                let coloured: String = pieces.iter().map(|(text, code)| format!("{code}{text}")).collect();
+                let coloured: String = pieces.iter().flat_map(|(text, code)| [code.as_str(), text.as_str()]).collect();
                 let plain: String = pieces.iter().flat_map(|(text, _)| text.chars()).take(200).collect();
                 prop_assert_eq!(last_line(format!("{before}\r{coloured}\x1b[0m\n\n").as_bytes()), plain);
             }
@@ -1500,7 +1501,10 @@ mod tests {
             }
 
             #[test]
-            fn tail_is_the_end_of_the_file(content in prop::collection::vec(any::<u8>(), 0..200), bytes in 0..250_usize) {
+            fn tail_is_the_end_of_the_file(
+                content in prop::collection::vec(any::<u8>(), 0..200),
+                bytes in 0..250_usize,
+            ) {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("x");
                 fs::write(&path, &content).unwrap();
