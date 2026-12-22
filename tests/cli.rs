@@ -709,7 +709,8 @@ fn check_prints_what_it_found_and_notifies() {
 #[test]
 fn a_removed_job_keeps_running() {
     let sandbox = Sandbox::new();
-    let script = "until [ -e go ]; do sleep 0.02; done; echo finished";
+    // It also stops once a failed test has removed its directory.
+    let script = "until [ -e go ] || [ ! -d \"$PWD\" ]; do sleep 0.02; done; echo finished";
     let job = json_of(&mut sandbox.command(&["run", "--json", "--", "sh", "-c", script]));
     assert_eq!((&job["name"], &job["stallMinutes"]), (&Value::from("sh"), &Value::from(20)));
     let kept = json_of(&mut sandbox.command(&["add", "ec2", "--name", "e", "--instance", "i-1", "--json"]));
@@ -766,7 +767,7 @@ fn a_command_that_lives_through_sigquit_still_leaves_an_exit_code() {
     // SAFETY: the default action runs no code of ours.
     unsafe { libc::signal(libc::SIGQUIT, libc::SIG_DFL) };
     let sandbox = Sandbox::new();
-    let script = "trap 'echo threads' QUIT; echo ready; until [ -e go ]; do :; done";
+    let script = "trap 'echo threads' QUIT; echo ready; until [ -e go ] || [ ! -d \"$PWD\" ]; do :; done";
     let job = json_of(&mut sandbox.command(&["run", "--json", "--", "sh", "-c", script]));
     let [log, exit] = ["log", "exit"].map(|key| job["spec"][key].as_str().unwrap());
     assert_eq!(wait_for(log), "ready\n");
