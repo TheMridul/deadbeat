@@ -407,7 +407,8 @@ fn exit_code(path: &str) -> Option<i32> {
 fn track_suspend(job: &mut Job, activity: i64, now: i64, asleep: i64) {
     let slept = if job.suspend_seen < 0 { 0 } else { (asleep - job.suspend_seen).max(0) };
     job.suspend_seen = asleep;
-    if activity > job.activity {
+    // Not only a later one: the clock may have been set back in between.
+    if activity != job.activity {
         // The log was written some time since the last check, and only the
         // part of this check's sleep after that write can count.
         job.suspended = slept.min((now - activity).max(0));
