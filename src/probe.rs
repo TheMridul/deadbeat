@@ -556,11 +556,15 @@ mod tests {
                 }
             });
             let mut job = local(dir.path());
-            while job.state != "done" {
+            // One more check once it is over, so a failure there cannot leave
+            // this waiting for good.
+            let mut over = false;
+            while job.state != "done" && !over {
+                over = ending.is_finished();
                 evaluate_local(&mut job, now(), 0);
             }
             ending.join().unwrap();
-            assert_eq!(job.detail, "saved the model");
+            assert_eq!((job.state.as_str(), job.detail.as_str()), ("done", "saved the model"));
         }
     }
 
