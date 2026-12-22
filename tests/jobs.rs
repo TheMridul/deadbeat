@@ -576,6 +576,56 @@ fn a_job_that_ends_between_two_checks_in_one_second_is_announced_once() {
     assert_eq!(machine.check(), NOTHING);
 }
 
+/// What `kill -s SIGNAL PID` does with the pid that `deadbeat run` prints.
+fn signal_pid(worker: &Worker, signal: i32) {
+    let pid = libc::pid_t::try_from(worker.job.number("pid")).unwrap();
+    assert!(pid > 1);
+    // SAFETY: kill has no memory effects.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+}
+
+fn log_of(worker: &Worker) -> String {
+    fs::read_to_string(worker.job.text("log")).unwrap_or_default()
+}
+
+#[test]
+fn killing_the_pid_of_a_job_stops_its_command() {
+    let machine = Machine::new();
+    for (name, signal, code) in [("term", libc::SIGTERM, 143), ("int", libc::SIGINT, 130), ("hup", libc::SIGHUP, 129)] {
+        let command = ["sh", "-c", "echo $$; exec sleep 300"].map(String::from);
+        let job = machine.launch(name, 20, &command, None);
+        wait_until("the command says its pid", || log_of(&job).ends_with('\n'));
+        let command_pid: i64 = log_of(&job).trim().parse().unwrap();
+        signal_pid(&job, signal);
+        job.wait_for_end();
+        assert_eq!(probe::start_ticks(command_pid), "", "{name}: the command still runs");
+        assert_eq!(machine.check(), [format!("{name} failed")]);
+        // The shell may have a word to say about the signal, but it has the code.
+        assert!(job.detail().starts_with(&format!("Exit code {code}: ")), "{name}: {}", job.detail());
+    }
+}
+
+#[test]
+fn a_job_told_to_stop_is_not_over_until_its_command_is() {
+    let machine = Machine::new();
+    let (orders, worker) = machine.worker_command("train");
+    // Saves its work when told to stop, for as long as the test likes.
+    let script = r#"trap 'echo saving; read -r _ <"$0"; echo saved; exit 0' TERM
+echo ready; while :; do sleep 0.01; done"#;
+    let command = ["sh", "-c", script, worker.last().unwrap()].map(String::from);
+    let train = machine.launch("train", 20, &command, Some(orders));
+    wait_until("the command is ready", || log_of(&train).contains("ready\n"));
+    signal_pid(&train, libc::SIGTERM);
+    wait_until("the command starts to save", || log_of(&train).contains("saving\n"));
+    assert_eq!(machine.check(), NOTHING);
+    assert_eq!(train.state(), "running");
+
+    train.order("saved");
+    train.wait_for_end();
+    assert_eq!(machine.check(), ["train done"]);
+    assert_eq!(train.detail(), "saved");
+}
+
 #[test]
 fn a_job_outlives_the_session_that_started_it() {
     let machine = Machine::new();
