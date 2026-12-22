@@ -384,3 +384,24 @@ fn an_empty_skill_directory_variable_counts_as_unset() {
     assert!(sandbox.path("home/.agents/skills/deadbeat/SKILL.md").exists());
     assert_eq!(std::fs::read_dir(sandbox.path("work")).unwrap().count(), 0);
 }
+
+#[test]
+fn a_path_that_is_not_utf8_never_panics_or_is_saved_wrong() {
+    use std::os::unix::ffi::OsStrExt;
+    let sandbox = Sandbox::new();
+    let odd = sandbox.path("work").join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::copy(sandbox.path("bin/kaggle"), odd.join("kaggle")).unwrap();
+    for option in [["--output", "out"], ["--kaggle", "./kaggle"]] {
+        let mut args = vec!["add", "kaggle", "--name", "k", "--kernel", "me/k"];
+        args.extend(option);
+        let (code, _, err) = finish(sandbox.command(&args).current_dir(&odd));
+        assert_eq!(code, Some(1), "{option:?}: {err}");
+        assert!(err.starts_with("deadbeat: ") && err.contains("is not UTF-8"), "{option:?}: {err}");
+    }
+    assert_eq!(json_of(&mut sandbox.command(&["list", "--json"])), Value::Array(vec![]));
+    // The skill needs no path in jobs.json, so it installs all the same.
+    let installed = json_of(sandbox.command(&["skill", "install", "--json"]).env("DEADBEAT_SKILL_DIR", &odd));
+    assert!(installed["installed"].as_str().unwrap().ends_with("/deadbeat/SKILL.md"));
+    assert!(odd.join("deadbeat/SKILL.md").exists());
+}
