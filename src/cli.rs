@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -96,8 +97,17 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
-fn print_json(value: &Value) {
-    println!("{value}");
+/// Prints to stdout. A reader that stopped early, as head does, is no error.
+fn say(text: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write the output: {e}")),
+        _ => Ok(()),
+    }
+}
+
+fn print_json(value: &Value) -> Result<(), String> {
+    say(&format!("{value}\n"))
 }
 
 fn job_json(job: &Job) -> Value {
@@ -108,19 +118,21 @@ fn job_json(job: &Job) -> Value {
     value
 }
 
-fn print_jobs(jobs: &[Job], as_json: bool) {
+fn print_jobs(jobs: &[Job], as_json: bool) -> Result<(), String> {
     if as_json {
         return print_json(&Value::Array(jobs.iter().map(job_json).collect()));
     }
     if jobs.is_empty() {
-        println!("No jobs. Add one with deadbeat run or deadbeat add.");
+        return say("No jobs. Add one with deadbeat run or deadbeat add.\n");
     }
+    let mut text = String::new();
     for job in jobs {
-        println!("{}  {:<8}{}  ({})", job.id, job.state, job.name, job.source());
+        text += &format!("{}  {:<8}{}  ({})\n", job.id, job.state, job.name, job.source());
         if !job.detail.is_empty() {
-            println!("        {}", job.detail);
+            text += &format!("        {}\n", job.detail);
         }
     }
+    say(&text)
 }
 
 fn spec(value: Value) -> Map<String, Value> {
@@ -185,11 +197,10 @@ fn add(o: &Options) -> Result<(), String> {
     }
     Store::open().update(|jobs| jobs.push(job.clone()))?;
     if o.json {
-        print_json(&job_json(&job));
+        print_json(&job_json(&job))
     } else {
-        println!("Watching {} as {}", job.name, job.id);
+        say(&format!("Watching {} as {}\n", job.name, job.id))
     }
-    Ok(())
 }
 
 /// Whether `text` is OWNER/NAME, as GitHub and Kaggle write them.
@@ -248,11 +259,10 @@ fn run(o: &Options) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("no working directory: {e}"))?;
     let job = start(&Store::open(), name, &o.command, &cwd, o.stall()?.unwrap_or(20), &System)?;
     if o.json {
-        print_json(&job_json(&job));
+        print_json(&job_json(&job))
     } else {
-        println!("Started {} as {} (pid {})\nLog: {}", job.name, job.id, job.number("pid"), job.text("log"));
+        say(&format!("Started {} as {} (pid {})\nLog: {}\n", job.name, job.id, job.number("pid"), job.text("log")))
     }
-    Ok(())
 }
 
 /// Starts `command` in `cwd` in the background and adds it as a local job.
@@ -347,8 +357,7 @@ fn check(o: &Options) -> Result<(), String> {
     let store = Store::open();
     let results = check::probe_all(store.read()?, &System);
     check::record(&store, &results, &System)?;
-    print_jobs(&store.load(), o.json);
-    Ok(())
+    print_jobs(&store.load(), o.json)
 }
 
 fn remove(o: &Options) -> Result<(), String> {
@@ -362,11 +371,10 @@ fn remove(o: &Options) -> Result<(), String> {
         return Err(format!("no job {id}"));
     }
     if o.json {
-        print_json(&json!({"removed": id}));
+        print_json(&json!({"removed": id}))
     } else {
-        println!("Stopped watching {id}");
+        say(&format!("Stopped watching {id}\n"))
     }
-    Ok(())
 }
 
 fn install_skill(o: &Options) -> Result<(), String> {
@@ -379,43 +387,34 @@ fn install_skill(o: &Options) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     fs::write(&path, SKILL).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     if o.json {
-        print_json(&json!({"installed": path.to_string_lossy()}));
+        print_json(&json!({"installed": path.to_string_lossy()}))
     } else {
-        println!("Installed {}", path.display());
+        say(&format!("Installed {}\n", path.display()))
     }
-    Ok(())
 }
 
 fn dispatch(args: &[String]) -> Result<(), String> {
     let o = parse(args)?;
     if o.help {
-        print!("{USAGE}");
-        return Ok(());
+        return say(USAGE);
     }
     match o.positional.first().map(String::as_str) {
         None => {
             eprint!("{USAGE}");
             Err(String::new())
         }
-        Some("help") => {
-            print!("{USAGE}");
-            Ok(())
-        }
+        Some("help") => say(USAGE),
         Some("version") => {
             let version = env!("CARGO_PKG_VERSION");
             if o.json {
-                print_json(&json!({"version": version}));
+                print_json(&json!({"version": version}))
             } else {
-                println!("deadbeat {version}");
+                say(&format!("deadbeat {version}\n"))
             }
-            Ok(())
         }
         Some("run") => run(&o),
         Some("add") => add(&o),
-        Some("list") => {
-            print_jobs(&Store::open().read()?, o.json);
-            Ok(())
-        }
+        Some("list") => print_jobs(&Store::open().read()?, o.json),
         Some("check") => check(&o),
         Some("remove") => remove(&o),
         Some("skill") if o.positional.get(1).map(String::as_str) == Some("install") => install_skill(&o),
