@@ -141,11 +141,12 @@ pub fn record(store: &Store, results: &[Job], clock: &impl Clock) -> Result<(), 
 }
 
 /// Marks the notifications that failed to show, unless the job has moved on
-/// since: removed, or into another state.
+/// since: removed, or into another state. `notified` tells, not the last
+/// state, which a failed check in between leaves unknown.
 fn mark_unsent(stored: &mut [Job], unsent: &[&Job]) {
     for job in stored.iter_mut() {
-        if unsent.iter().any(|u| u.id == job.id && u.state == job.state && job.notified == job.state) {
-            job.unsent = job.state.clone();
+        if unsent.iter().any(|u| u.id == job.id && u.state == job.notified) {
+            job.unsent = job.notified.clone();
         }
     }
 }
