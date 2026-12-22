@@ -148,7 +148,7 @@ fn add(o: &Options) -> Result<(), String> {
             }
             job.spec = spec(json!({"host": o.value("host"), "log": o.value("log")}));
             if let Some(pid) = o.values.get("pid") {
-                let pid: i64 = pid.parse().map_err(|_| "--pid takes a number")?;
+                let pid = pid.parse::<i64>().ok().filter(|&pid| pid >= 1).ok_or("--pid takes a number from 1")?;
                 job.spec.insert("pid".into(), json!(pid));
             }
         }
