@@ -266,6 +266,13 @@ fn set(job: &mut Job, state: &str, detail: impl Into<String>) {
     job.detail = detail.into();
 }
 
+/// The lines after the marker. Kept as bytes, so `last_line` can see where the
+/// log was cut.
+fn ssh_reply(out: &[u8]) -> Vec<&[u8]> {
+    let lines = out.split(|byte| *byte == b'\n');
+    lines.skip_while(|line| line.trim_ascii() != SSH_MARKER.as_bytes()).skip(1).collect()
+}
+
 pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
     job.checked = now;
     if job.kind == "ec2" && instance_gone(code, out, err) {
@@ -292,12 +299,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
 
     match job.kind.as_str() {
         "ssh" => {
-            // Kept as bytes, so last_line can see where the log was cut.
-            let lines: Vec<&[u8]> = out
-                .split(|byte| *byte == b'\n')
-                .skip_while(|line| line.trim_ascii() != SSH_MARKER.as_bytes())
-                .skip(1)
-                .collect();
+            let lines = ssh_reply(out);
             let text = |index: usize| lines.get(index).map_or("", |line| str::from_utf8(line).unwrap_or("").trim());
             let number = |index: usize| text(index).parse::<i64>().ok();
             let process = text(2);
