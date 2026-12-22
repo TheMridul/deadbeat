@@ -150,7 +150,7 @@ fn add(o: &Options) -> Result<(), String> {
             }
         }
         "git" => {
-            if !o.value("repo").contains('/') {
+            if !owner_and_name(o.value("repo")) {
                 return Err("add git needs --repo OWNER/REPO".into());
             }
             let branch = o.values.get("branch").map(String::as_str).unwrap_or("main");
@@ -159,8 +159,7 @@ fn add(o: &Options) -> Result<(), String> {
         }
         "kaggle" => {
             let kernel = o.value("kernel");
-            let word = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-            if !kernel.split_once('/').is_some_and(|(owner, slug)| word(owner) && word(slug)) {
+            if !owner_and_name(kernel) {
                 return Err("add kaggle needs --kernel OWNER/SLUG, as in kaggle.com/code/OWNER/SLUG".into());
             }
             let cli = kaggle_cli(o.values.get("kaggle").map(String::as_str))?;
@@ -191,6 +190,12 @@ fn add(o: &Options) -> Result<(), String> {
         println!("Watching {} as {}", job.name, job.id);
     }
     Ok(())
+}
+
+/// Whether `text` is OWNER/NAME, as GitHub and Kaggle write them.
+fn owner_and_name(text: &str) -> bool {
+    let word = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    text.split_once('/').is_some_and(|(owner, name)| word(owner) && word(name))
 }
 
 fn absolute(path: impl AsRef<Path>) -> Result<PathBuf, String> {
