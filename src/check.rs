@@ -424,6 +424,33 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_answer_is_not_dated_by_a_slow_one() {
+        /// Finer than whole seconds, so the test need not be slow.
+        struct Nanos;
+        impl Clock for Nanos {
+            fn now(&self) -> i64 {
+                std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64
+            }
+
+            fn asleep(&self) -> i64 {
+                0
+            }
+        }
+        // Written by a child: a file this process had open for writing could
+        // be held open by another test's fork, and then would not run.
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("slow");
+        let write = "printf '#!/bin/sh\\nsleep 0.6\\n' >\"$1\" && chmod +x \"$1\"";
+        assert!(Command::new("sh").args(["-c", write, "sh"]).arg(&slow).status().unwrap().success());
+        let kaggle = |cli: &str| with_spec(job(cli, "kaggle", "running"), serde_json::json!({"cli": cli, "kernel": "k"}));
+        // An unreachable host ahead of a quick job in the list. Dated by the
+        // slow answer, the quick one looks newer than what an overlapping
+        // check found and saved meanwhile, and undoes it.
+        let checked = probe_all(vec![kaggle(slow.to_str().unwrap()), kaggle("true")], &Nanos);
+        assert!(checked[1].checked < checked[0].checked, "{} {}", checked[1].checked, checked[0].checked);
+    }
+
+    #[test]
     fn a_local_check_reads_the_suspend_clock() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("job.log");
