@@ -535,6 +535,18 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_that_fails_during_a_failed_check_is_still_retried() {
+        let mut jobs = vec![job("a", "ssh", "running")];
+        let done = job("a", "ssh", "done");
+        let alerts = merge(&mut jobs, std::slice::from_ref(&done));
+        // While notify-send hangs, an overlapping check cannot reach the host.
+        // That says nothing about the job, which has not moved on.
+        merge(&mut jobs, &[job("a", "ssh", "unknown")]);
+        mark_unsent(&mut jobs, &[&alerts.new[0]]);
+        assert_eq!(merge(&mut jobs, &[done]).retry.len(), 1);
+    }
+
+    #[test]
     fn only_the_jobs_whose_notification_failed_are_marked() {
         let announced = |id: &str| Job { notified: "done".into(), ..job(id, "git", "done") };
         let mut jobs = vec![announced("a"), announced("b"), job("c", "git", "done")];
@@ -682,6 +694,13 @@ mod tests {
                             mark_unsent(&mut stored, &unsent);
                             for job in unsent {
                                 owed[index(job)].push(job.state.clone());
+                                // Unless the job is gone or has moved on, it will be retried.
+                                let current = stretches(&history[index(job)]).last().map(|(state, _)| *state);
+                                if let Some(stored) = stored.iter().find(|stored| stored.id == job.id)
+                                    && current == Some(job.state.as_str())
+                                {
+                                    prop_assert_eq!(&stored.unsent, &job.state);
+                                }
                             }
                         }
                         Event::Remove(which) => stored.retain(|job| job.id != IDS[which]),
