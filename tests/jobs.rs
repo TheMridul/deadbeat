@@ -561,6 +561,22 @@ fn jobs_in_different_states_do_not_affect_each_other() {
 }
 
 #[test]
+fn a_job_that_ends_between_two_checks_in_one_second_is_announced_once() {
+    let machine = Machine::new();
+    let export = machine.start("export");
+    // The timer's check sees the job running and is then held up, say by a
+    // slow ssh probe. The panel's check sees it done and saves first.
+    let timer = check::probe_all(machine.store.read().unwrap(), &machine.clock);
+    export.exits(0);
+    let panel = check::probe_all(machine.store.read().unwrap(), &machine.clock);
+    assert_eq!(machine.save(&panel), ["export done"]);
+    assert_eq!(machine.save(&timer), NOTHING);
+
+    machine.clock.pass(5 * MINUTE);
+    assert_eq!(machine.check(), NOTHING);
+}
+
+#[test]
 fn a_job_outlives_the_session_that_started_it() {
     let machine = Machine::new();
     let (orders, command) = machine.worker_command("train");
