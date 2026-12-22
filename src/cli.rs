@@ -58,6 +58,14 @@ impl Options {
         self.values.get(key).map_or("", String::as_str)
     }
 
+    /// An option that may be left out, but not be empty.
+    fn optional(&self, key: &str) -> Result<Option<&str>, String> {
+        match self.values.get(key).map(String::as_str) {
+            Some("") => Err(format!("--{key} needs a value")),
+            value => Ok(value),
+        }
+    }
+
     fn stall(&self) -> Result<Option<i64>, String> {
         match self.values.get("stall") {
             None => Ok(None),
@@ -157,7 +165,7 @@ fn add(o: &Options) -> Result<(), String> {
                 return Err("add ec2 needs --instance".into());
             }
             job.spec = spec(json!({"instance": o.value("instance")}));
-            if let Some(region) = o.values.get("region") {
+            if let Some(region) = o.optional("region")? {
                 job.spec.insert("region".into(), json!(region));
             }
         }
@@ -165,7 +173,7 @@ fn add(o: &Options) -> Result<(), String> {
             if !owner_and_name(o.value("repo")) {
                 return Err("add git needs --repo OWNER/REPO".into());
             }
-            let branch = o.values.get("branch").map_or("main", String::as_str);
+            let branch = o.optional("branch")?.unwrap_or("main");
             job.spec = spec(json!({"repo": o.value("repo"), "branch": branch}));
             job.stall_minutes = 180;
         }
