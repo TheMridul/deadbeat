@@ -699,6 +699,29 @@ fn a_removed_job_keeps_running() {
 }
 
 #[test]
+fn a_job_killed_as_soon_as_run_answers_is_stopped() {
+    let sandbox = Sandbox::new();
+    // A shell that dawdles between its first command, the trap, and the rest.
+    let paused = sandbox.path("paused");
+    sandbox.script(
+        "bin/sh",
+        &format!(
+            "script=$(printf '%s' \"$2\" | sed 's|;|; echo > \"{}\"; sleep 0.5;|')\n\
+             shift 2\n\
+             exec /bin/sh -c \"$script\" \"$@\"",
+            paused.display()
+        ),
+    );
+    let job = json_of(&mut sandbox.command(&["run", "--json", "--", "sleep", "5"]));
+    wait_for(&paused);
+    let pid = libc::pid_t::try_from(job["spec"]["pid"].as_i64().unwrap()).unwrap();
+    assert!(pid > 1);
+    // SAFETY: kill has no memory effects.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert_eq!(wait_for(job["spec"]["exit"].as_str().unwrap()), "143\n");
+}
+
+#[test]
 fn run_says_where_to_look() {
     let sandbox = Sandbox::new();
     let (code, text, err) = finish(&mut sandbox.command(&["run", "--name", "greet", "--stall", "3", "--", "true"]));
