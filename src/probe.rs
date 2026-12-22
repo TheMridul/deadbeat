@@ -900,4 +900,15 @@ mod tests {
         evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tAlign\\tthe table\n", b"", now());
         assert_eq!(job.detail, "Align\tthe table");
     }
+
+    #[test]
+    fn a_log_dated_1970_is_stalled_not_running_forever() {
+        let mut job = ssh();
+        // Bucket mounts and boards without a clock battery date files from 0.
+        evaluate(&mut job, 0, b"@deadbeat\n1800000000\n0\nalive\nstep 9\n", b"", 1_800_000_000);
+        assert_eq!(job.state, "stalled");
+        // The same, on a host whose clock runs a minute ahead of ours.
+        evaluate(&mut job, 0, b"@deadbeat\n1800000060\n30\nalive\nstep 9\n", b"", 1_800_000_000);
+        assert_eq!(job.state, "stalled");
+    }
 }
