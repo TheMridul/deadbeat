@@ -19,6 +19,9 @@ use crate::store::Job;
 /// prints first is skipped rather than read as the answer.
 const SSH_MARKER: &str = "@deadbeat";
 
+/// The most the ssh probe sends of a log's last lines.
+const SSH_LOG_BYTES: u32 = 16_384;
+
 pub struct Command {
     pub program: String,
     pub args: Vec<String>,
@@ -186,10 +189,12 @@ pub fn command(job: &Job) -> Option<Command> {
             // newline. After the marker, one line each: the remote clock, the log's
             // mtime (-1 when missing; -L so a latest.log symlink gives its
             // target's), whether the process lives, then the log's last lines.
+            // Those are cut by bytes too: a progress bar that only returns to
+            // the start of its line makes the whole log one line.
             let script = format!(
                 "f={}; echo; echo {SSH_MARKER}; date +%s; \
                  if [ -e \"$f\" ]; then stat -L -c %Y \"$f\"; else echo -1; fi; \
-                 {pid_check}; [ -e \"$f\" ] && tail -n 3 \"$f\"; true",
+                 {pid_check}; [ -e \"$f\" ] && tail -n 3 \"$f\" | tail -c {SSH_LOG_BYTES}; true",
                 remote_path(job.text("log"))
             );
             // No shared connection: with ControlPersist the proxy runs in a
