@@ -1003,10 +1003,12 @@ mod tests {
     #[test]
     fn an_ssh_reply_cut_short_is_unknown() {
         // A connection that drops while the script runs, at each line.
-        for reply in ["", "@deadbeat", "@deadbeat\n", "@deadbeat\n1000\n", "@deadbeat\n1000\n400\n", "@deadbeat\n1000\n400\nali"] {
+        let whole = "@deadbeat\n1000\n400\nalive";
+        for reply in ["", &whole[..9], &whole[..10], &whole[..15], &whole[..19], &whole[..22]] {
             let mut job = Job { activity: 42, ..ssh() };
             evaluate(&mut job, 0, reply.as_bytes(), b"", 5000);
-            assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "Unexpected reply from box"), "{reply:?}");
+            assert_eq!(job.state, "unknown", "{reply:?}");
+            assert_eq!(job.detail, "Unexpected reply from box");
             assert_eq!(job.activity, 42);
         }
     }
@@ -1037,7 +1039,8 @@ mod tests {
     #[test]
     fn ec2_replies_beyond_the_usual() {
         let mut job = job_with_instance();
-        evaluate(&mut job, 0, br#"{"state":"pending","launch":"2026-11-09T02:00:00+00:00","lifecycle":null,"reason":""}"#, b"", 5000);
+        let pending = br#"{"state":"pending","launch":"2026-11-09T02:00:00+00:00","lifecycle":null,"reason":""}"#;
+        evaluate(&mut job, 0, pending, b"", 5000);
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "Running"));
         assert_eq!(job.activity, parse_iso("2026-11-09T02:00:00Z"));
         // An instance that runs for weeks is quiet, not stalled.
@@ -1059,7 +1062,8 @@ mod tests {
         let mut job = Job { activity: 42, ..job("git", json!({"repo": "o/r", "branch": "b"})) };
         for reply in [&b""[..], b"\n", b"soon\tx\n", b"\xff\xfe\n", b"\tno date\n"] {
             evaluate(&mut job, 0, reply, b"", now());
-            assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "Unexpected reply from GitHub"), "{reply:?}");
+            assert_eq!(job.state, "unknown", "{reply:?}");
+            assert_eq!(job.detail, "Unexpected reply from GitHub");
             assert_eq!(job.activity, 42);
         }
         // An empty commit message leaves only the date.
@@ -1104,7 +1108,7 @@ mod tests {
             assert_eq!((job.state.as_str(), job.detail.as_str()), (state, detail), "{status}");
         }
         // An upgrade notice may come first, and the message may be empty.
-        let reply = b"Warning: Looks like you're using an outdated version\nme/k has status \"error\"\nFailure message: \"\"\n";
+        let reply = b"Warning: a newer version is out\nme/k has status \"error\"\nFailure message: \"\"\n";
         evaluate(&mut job, 0, reply, b"", 5000);
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Error"));
     }
@@ -1177,7 +1181,8 @@ mod tests {
         let process = |pid: Value| {
             let job = job("ssh", json!({"host": "box", "log": "~/run.log", "pid": pid}));
             let script = command(&job).unwrap().args.pop().unwrap();
-            let output = std::process::Command::new("sh").args(["-c", &script]).env("HOME", dir.path()).output().unwrap();
+            let mut sh = std::process::Command::new("sh");
+            let output = sh.args(["-c", &script]).env("HOME", dir.path()).output().unwrap();
             let text = String::from_utf8(output.stdout).unwrap();
             text.lines().skip_while(|line| *line != SSH_MARKER).nth(3).unwrap().to_string()
         };
@@ -1314,5 +1319,194 @@ mod tests {
         // Sleep after that counts from the new reading.
         evaluate_local(&mut job, 1_800_002_000, 900);
         assert_eq!((job.state.as_str(), job.suspended), ("running", 900));
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        const STATES: [&str; 6] = ["running", "stalled", "done", "failed", "ended", "unknown"];
+
+        /// No regression files, and fewer cases for tests that start a shell.
+        fn cases(cases: u32) -> ProptestConfig {
+            ProptestConfig { cases, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        /// Output that is sometimes noise, and often the pieces of a real
+        /// reply in an order no tool would send.
+        fn output() -> impl Strategy<Value = Vec<u8>> {
+            let piece = prop_oneof![
+                Just(b"@deadbeat\n".to_vec()),
+                any::<i64>().prop_map(|n| format!("{n}\n").into_bytes()),
+                prop::sample::select(vec!["alive\n", "dead\n", "-\n", "\t", "\\", "\r", "\0", "\x1b[", "null", "\""])
+                    .prop_map(|s| s.as_bytes().to_vec()),
+                Just(b"2026-11-09T07:14:28Z\t".to_vec()),
+                Just(br#"{"state":"running","launch":"9999-12-31T23:59:59Z"}"#.to_vec()),
+                Just(b"me/k has status \"KernelWorkerStatus.ERROR\"\nFailure message: ".to_vec()),
+                prop::collection::vec(any::<u8>(), 0..20),
+            ];
+            prop::collection::vec(piece, 0..8).prop_map(|pieces| pieces.concat())
+        }
+
+        /// Text for a shell, rich in what a shell treats specially. No NUL,
+        /// which no argument can hold.
+        fn shell_text() -> impl Strategy<Value = String> {
+            let special = prop::sample::select(vec!["'", "\"", "\\", "$HOME", "`id`", "\n", " ", "~/", "~", "*", "-", "!", ";"]);
+            prop::collection::vec(prop_oneof![special.prop_map(String::from), "[^\0]{0,4}"], 0..8)
+                .prop_map(|pieces| pieces.concat())
+        }
+
+        /// What a real sh makes of a quoted word.
+        fn through_sh(word: &str) -> String {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("printf %s {word}")])
+                .env("HOME", "/home/o'brien $x")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        proptest! {
+            #![proptest_config(cases(512))]
+
+            #[test]
+            fn any_reply_leaves_a_documented_state(
+                kind in prop::sample::select(vec!["ssh", "ec2", "git", "kaggle", "local", "later", ""]),
+                before in prop::sample::select(STATES.to_vec()),
+                code in prop_oneof![Just(0), any::<i32>()],
+                (out, err) in (output(), output()),
+                now in any::<i64>(),
+                stall_minutes in any::<i64>(),
+            ) {
+                let mut job = Job { state: before.into(), stall_minutes, ..job(kind, json!({})) };
+                evaluate(&mut job, code, &out, &err, now);
+                prop_assert!(STATES.contains(&job.state.as_str()), "{}", job.state);
+                prop_assert_eq!(job.checked, now);
+                // A log can hold NULs, and notify-send cannot be given one.
+                prop_assert!(kind != "ssh" || !job.detail.contains('\0'), "{:?}", job.detail);
+            }
+
+            #[test]
+            fn an_ssh_reply_gives_the_state_its_ages_imply(
+                now in 1_700_000_000..2_000_000_000_i64,
+                skew in -100_000..100_000_i64,
+                age in prop_oneof![-5..10_000_i64, 0..1_600_000_000_i64],
+                stall_minutes in 1..200_i64,
+                process in prop::sample::select(vec!["alive", "dead", "-"]),
+                banner in "[a-z \n]{0,30}",
+            ) {
+                let mut job = Job { stall_minutes, ..ssh() };
+                let remote = now + skew;
+                let reply = format!("{banner}\n@deadbeat\n{remote}\n{}\n{process}\nstep 9\n", remote - age);
+                evaluate(&mut job, 0, reply.as_bytes(), b"", now);
+                let expected = match process {
+                    "dead" => "ended",
+                    _ if age > stall_minutes * 60 => "stalled",
+                    _ => "running",
+                };
+                prop_assert_eq!((job.state.as_str(), job.detail.as_str()), (expected, "step 9"));
+                prop_assert_eq!(job.activity, now - age);
+            }
+
+            #[test]
+            fn a_line_is_short_and_on_one_line(text in prop::collection::vec(any::<u8>(), 0..2000)) {
+                let line = last_line(&text);
+                prop_assert!(line.chars().count() <= 200);
+                prop_assert!(!line.contains(['\n', '\r', '\0']), "{:?}", line);
+            }
+
+            #[test]
+            fn a_line_keeps_its_text_and_loses_its_colours(
+                pieces in prop::collection::vec(("[a-zé\\[;0-9]{1,6}", "\x1b\\[[0-?]{0,8}[ -/]{0,2}[@-~]"), 1..20),
+                before in "[a-z\n\r]{0,20}",
+            ) {
+                let coloured: String = pieces.iter().map(|(text, code)| format!("{code}{text}")).collect();
+                let plain: String = pieces.iter().flat_map(|(text, _)| text.chars()).take(200).collect();
+                prop_assert_eq!(last_line(format!("{before}\r{coloured}\x1b[0m\n\n").as_bytes()), plain);
+            }
+
+            #[test]
+            fn a_commit_subject_survives_tsv(subject in "([a-zé \\\\tnr]|\t){0,40}") {
+                let mut job = job("git", json!({"repo": "o/r", "branch": "b"}));
+                let escaped = subject.replace('\\', r"\\").replace('\t', r"\t");
+                evaluate(&mut job, 0, format!("2026-11-09T07:14:28Z\t{escaped}\n").as_bytes(), b"", now());
+                prop_assert_eq!(job.detail, subject.trim());
+            }
+
+            #[test]
+            fn suspended_time_fits_between_the_write_and_now(
+                // For each check: seconds awake and asleep since the last one,
+                // and how long before it the log was written, if it was.
+                checks in prop::collection::vec((1..2000_i64, 0..20_000_i64, prop::option::of(0..3000_i64)), 1..20),
+                slept_before in 0..100_000_i64,
+            ) {
+                let started = 1_800_000_000;
+                let (mut now, mut asleep, mut wrote) = (started, slept_before, started);
+                let mut job = Job { activity: started, suspend_seen: slept_before, ..Job::default() };
+                let mut slept_since_seen_write = 0;
+                for (awake, slept, written) in checks {
+                    let previous = now;
+                    now += awake + slept;
+                    asleep += slept;
+                    slept_since_seen_write += slept;
+                    if let Some(ago) = written {
+                        wrote = (now - ago).max(previous + 1);
+                        slept_since_seen_write = slept;
+                    }
+                    track_suspend(&mut job, wrote, now, asleep);
+                    job.activity = wrote; // as mark_activity does
+                    prop_assert!(job.suspended >= 0);
+                    prop_assert!(job.suspended <= now - wrote, "{} of {}", job.suspended, now - wrote);
+                    // Nor more than the machine slept, and all of it if the
+                    // log has been quiet throughout.
+                    prop_assert!(job.suspended <= slept_since_seen_write);
+                    if written.is_none() && wrote == started {
+                        prop_assert_eq!(job.suspended, asleep - slept_before);
+                    }
+                }
+            }
+
+            #[test]
+            fn suspended_time_is_never_negative_whatever_the_clocks_do(
+                checks in prop::collection::vec((0..4_000_000_000_i64, 0..4_000_000_000_i64, 0..1_000_000_i64), 1..10),
+            ) {
+                let mut job = Job::default();
+                for (wrote, now, asleep) in checks {
+                    track_suspend(&mut job, wrote, now, asleep);
+                    job.activity = wrote;
+                    prop_assert!(job.suspended >= 0);
+                    prop_assert_eq!(job.suspend_seen, asleep);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(cases(64))]
+
+            #[test]
+            fn a_quoted_word_survives_a_shell(text in shell_text()) {
+                prop_assert_eq!(through_sh(&shell_quote(&text)), text);
+            }
+
+            #[test]
+            fn a_remote_path_changes_only_its_home(text in shell_text()) {
+                let home = "/home/o'brien $x";
+                let expected = match text.strip_prefix('~') {
+                    Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+                    _ => text.clone(),
+                };
+                prop_assert_eq!(through_sh(&remote_path(&text)), expected);
+            }
+
+            #[test]
+            fn tail_is_the_end_of_the_file(content in prop::collection::vec(any::<u8>(), 0..200), bytes in 0..250_usize) {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("x");
+                fs::write(&path, &content).unwrap();
+                let expected = &content[content.len().saturating_sub(bytes)..];
+                prop_assert_eq!(tail(path.to_str().unwrap(), bytes as u64), expected);
+            }
+        }
     }
 }
