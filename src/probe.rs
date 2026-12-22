@@ -824,4 +824,14 @@ mod tests {
         assert_eq!(last_line(&[&[0; 300][..], b"step 5\n"].concat()), "step 5");
         assert_eq!(last_line(b"step 5\n\0\0\0"), "step 5");
     }
+
+    #[test]
+    fn every_colour_code_is_dropped_from_a_line() {
+        // True colour and curly underlines separate their numbers with colons.
+        assert_eq!(last_line(b"\x1b[38:2::255:128:0mloss\x1b[0m \x1b[4:3m0.4\x1b[24m"), "loss 0.4");
+        // Private modes, as full-screen programs set them.
+        assert_eq!(last_line(b"\x1b[>4;1m\x1b[?25lsaved\x1b[?25h"), "saved");
+        // What `tput sgr0` prints on most terminals: a charset, then a reset.
+        assert_eq!(last_line(b"\x1b[1mdone\x1b(B\x1b[m\n"), "done");
+    }
 }
