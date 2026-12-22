@@ -56,15 +56,21 @@ pub fn last_line(text: &[u8]) -> String {
     String::new()
 }
 
-/// Drops CSI escape sequences such as colours and cursor moves.
+/// Drops CSI escape sequences such as colours and cursor moves, and the
+/// charset switch that `tput sgr0` prints before its reset.
 fn strip_ansi(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
+        if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric) {
+            i += 3;
+            continue;
+        }
         if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'[') {
             let mut j = i + 2;
-            while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == ';' || chars[j] == '?') {
+            // Every parameter byte: digits, and the separators : ; < = > ?
+            while j < chars.len() && ('0'..='?').contains(&chars[j]) {
                 j += 1;
             }
             while j < chars.len() && (' '..='/').contains(&chars[j]) {
