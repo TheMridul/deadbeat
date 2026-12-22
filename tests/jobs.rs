@@ -5,9 +5,10 @@
 //! writes is dated by that clock.
 
 use std::cell::Cell;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -799,6 +800,83 @@ fn a_probe_that_fails_is_unknown_and_leaves_the_other_jobs_alone() {
     fs::rename(machine.reply("unplugged"), machine.reply("box")).unwrap();
     assert_eq!(machine.deadbeat_check(), NOTHING);
     assert_eq!(machine.state("host"), "stalled");
+}
+
+/// Runs the real `deadbeat check` and returns what it said on stderr.
+fn check_and_listen(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{said}");
+    said
+}
+
+#[test]
+fn without_notify_send_a_notification_waits_until_there_is_one() {
+    let machine = Machine::new();
+    let train = machine.deadbeat_run("train");
+    train.says("epoch 9");
+    train.exits(0);
+    // A path with nothing on it: a local job needs no other program.
+    let nowhere = machine.dir.path().join("nowhere");
+    for _ in 0..2 {
+        let said = check_and_listen(machine.command(&["check"]).env("PATH", &nowhere));
+        assert!(said.contains("cannot run notify-send ("), "{said}");
+        assert!(said.contains("for \"train is done\"; will retry"), "{said}");
+        let job = machine.job("train");
+        assert_eq!((job.state.as_str(), job.unsent.as_str()), ("done", "done"));
+    }
+    assert_eq!(machine.deadbeat_check(), [notification("normal", "train is done", "epoch 9")]);
+    assert_eq!(machine.job("train").unsent, "");
+    assert_eq!(machine.deadbeat_check(), NOTHING);
+}
+
+/// Watches the stand-in kernel, which has just completed, in this state
+/// directory, with its output to go to `output`.
+fn watch_finished_kernel(machine: &Machine, state: &OsStr, output: &str) {
+    machine.set_reply("kaggle", "me/train has status \"KernelWorkerStatus.COMPLETE\"\n");
+    let mut add = machine.command(&["add", "kaggle", "--name", "kernel", "--kernel", "me/train", "--output", output]);
+    assert!(add.env("DEADBEAT_STATE_DIR", state).stdout(Stdio::null()).status().unwrap().success());
+}
+
+#[test]
+fn output_with_nowhere_to_go_is_reported_and_holds_up_nothing_else() {
+    let machine = Machine::new();
+    let state = machine.dir.path().join("state");
+    // A file where the directory has to be.
+    machine.set_reply("taken", "mine");
+    let output = machine.reply("taken").join("out");
+    let output = output.to_str().unwrap();
+    watch_finished_kernel(&machine, state.as_os_str(), output);
+    let export = machine.deadbeat_run("export");
+    export.exits(0);
+
+    let said = check_and_listen(&mut machine.command(&["check"]));
+    let expected = format!("deadbeat: cannot fetch the output of kernel: cannot create {output}: ");
+    assert!(said.contains(&expected), "{said}");
+    let expected = [notification("normal", "kernel is done", "Complete"), notification("normal", "export is done", "")];
+    assert_eq!(machine.new_notifications(), expected);
+    assert_eq!(states_and_details(&machine, ["kernel", "export"]), ["done: Complete", "done: "]);
+
+    // No download is left behind, and the next check has nothing to say.
+    assert_eq!(machine.store.read().unwrap().len(), 2);
+    assert_eq!(check_and_listen(&mut machine.command(&["check"])), "");
+    assert_eq!(machine.deadbeat_check(), NOTHING);
+}
+
+#[test]
+fn a_download_that_cannot_start_is_reported_and_not_watched() {
+    let machine = Machine::new();
+    // A job started here could not be saved: jobs.json holds only UTF-8, and
+    // its log would go to a path that is not.
+    let state = machine.dir.path().join(OsStr::from_bytes(b"st\xffate"));
+    let output = machine.dir.path().join("out");
+    watch_finished_kernel(&machine, state.as_os_str(), output.to_str().unwrap());
+
+    let said = check_and_listen(machine.command(&["check"]).env("DEADBEAT_STATE_DIR", &state));
+    assert!(said.contains("deadbeat: cannot fetch the output of kernel: ") && said.contains(" is not UTF-8"), "{said}");
+    assert_eq!(machine.new_notifications(), [notification("normal", "kernel is done", "Complete")]);
+    let jobs = Store::new(&state).read().unwrap();
+    assert_eq!(jobs.iter().map(|job| job.name.as_str()).collect::<Vec<_>>(), ["kernel"]);
 }
 
 #[derive(Clone, Debug)]
