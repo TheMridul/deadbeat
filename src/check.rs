@@ -422,6 +422,16 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_that_has_to_be_killed_has_timed_out() {
+        // Whatever it printed before it hung is not why the check failed.
+        for before in ["", "echo Connecting >&2; "] {
+            let hangs = script(&format!("trap '' TERM; {before}exec sleep 60"));
+            let (code, _, err) = text(run_within(&hangs, Duration::from_millis(500), Duration::from_millis(200)));
+            assert_eq!((code, err.as_str()), (124, "Timed out after 0.5 seconds"), "{before:?}");
+        }
+    }
+
+    #[test]
     fn a_program_can_neither_prompt_nor_page() {
         let (code, out, _) = sh("cat; echo \"[$GH_PROMPT_DISABLED][$AWS_PAGER][$DBUS_SESSION_BUS_ADDRESS]\"");
         assert_eq!((code, out.as_str()), (0, "[1][][unix:path=/nonexistent]\n"));
