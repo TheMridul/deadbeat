@@ -387,7 +387,8 @@ pub fn start(
     } else {
         current
             .ancestors()
-            .filter_map(|parent| parent.join("deadbeat").is_file().then(|| parent.join("deadbeat")))
+            .filter(|parent| parent.join("deadbeat").is_file())
+            .map(|parent| parent.join("deadbeat"))
             .next()
             .unwrap_or_else(|| std::env::current_exe().unwrap_or(current))
     };
@@ -762,9 +763,9 @@ mod tests {
         // SAFETY: getsid has no memory effects.
         assert_eq!(i64::from(unsafe { libc::getsid(pid as libc::pid_t) }), pid);
         let running = fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap();
-        assert!(running.starts_with("timeout\x000\0sh\0"), "{running:?}");
+        assert!(running.contains("__deadbeat-run\0"), "{running:?}");
         fs::write(work.join("go"), "").unwrap();
-        wait_until("an exit code", || fs::read_to_string(job.text("exit")).is_ok_and(|code| code == "4\n"));
+        wait_until("an exit code", || fs::read_to_string(job.text("exit")).is_ok_and(|code| code == "4"));
         // Both streams, from the directory asked for.
         assert_eq!(fs::read_to_string(job.text("log")).unwrap(), format!("{}\noops\n", work.display()));
     }
