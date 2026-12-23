@@ -201,8 +201,8 @@ pub fn command(job: &Job) -> Option<Command> {
             // the start of its line makes the whole log one line.
             let script = format!(
                 "f={}; echo; echo {SSH_MARKER}; date +%s; \
-                 if [ -e \"$f\" ]; then stat -L -c %Y \"$f\"; else echo -1; fi; \
-                 {pid_check}; [ -e \"$f\" ] && tail -n 3 \"$f\" | tail -c {SSH_LOG_BYTES}; true",
+                 if [ -e \"$f\" ]; then stat -L -c %Y -- \"$f\"; else echo -1; fi; \
+                 {pid_check}; [ -e \"$f\" ] && tail -n 3 -- \"$f\" | tail -c {SSH_LOG_BYTES}; true",
                 remote_path(job.text("log"))
             );
             // No shared connection: with ControlPersist the proxy runs in a
