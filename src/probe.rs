@@ -71,13 +71,20 @@ pub fn last_line(text: &[u8]) -> String {
     let text = String::from_utf8_lossy(text).replace('\0', "");
     for line in text.split('\n').rev() {
         let segment = line.split('\r').rfind(|s| !s.is_empty()).unwrap_or("");
-        let cleaned = strip_ansi(segment);
-        let trimmed = cleaned.trim();
-        if !trimmed.is_empty() {
-            return trimmed.chars().filter(|ch| !ch.is_control()).take(200).collect();
+        let line = printable(&segment.replace('\t', " "));
+        if !line.is_empty() {
+            return line;
         }
     }
     String::new()
+}
+
+/// Text fit for a detail: no escape sequences or control characters but tabs,
+/// and at most 200 characters.
+fn printable(text: &str) -> String {
+    let text: String = strip_ansi(text).chars().filter(|ch| *ch == '\t' || !ch.is_control()).collect();
+    let short: String = text.trim().chars().take(200).collect();
+    short.trim_end().into()
 }
 
 /// Drops CSI escape sequences such as colours and cursor moves, and the
