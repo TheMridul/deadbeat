@@ -62,7 +62,7 @@ function parseJobs(raw) {
   } catch (e) {
     return []
   }
-  var list = parsed && Array.isArray(parsed.jobs) ? parsed.jobs.slice(0, MAX_JOBS) : []
+  var list = parsed && Array.isArray(parsed.jobs) ? parsed.jobs : []
   var jobs = []
   for (var i = 0; i < list.length; i++) {
     var j = list[i]
@@ -88,7 +88,10 @@ function parseJobs(raw) {
     job.source = source(job)
     jobs.push(job)
   }
-  return jobs
+  if (jobs.length <= MAX_JOBS) return jobs
+  // Finished jobs stay until someone clears them, and new ones are added at
+  // the end, so the ones to leave out are the oldest that are over.
+  return ordered(jobs, ["stalled", "running", "unknown", "failed", "done", "ended"]).slice(0, MAX_JOBS)
 }
 
 // Counts per state, plus the two the bar cares about.
@@ -105,12 +108,16 @@ function summary(jobs) {
   return counts
 }
 
+// In the order of these states, newest activity first within each.
+function ordered(jobs, states) {
+  return jobs.slice().sort(function(a, b) {
+    return (states.indexOf(a.state) - states.indexOf(b.state)) || (b.activity - a.activity)
+  })
+}
+
 // Problems first, then live jobs, then finished ones; newest activity first.
 function sorted(jobs) {
-  var rank = { stalled: 0, failed: 1, unknown: 2, running: 3, done: 4, ended: 5 }
-  return jobs.slice().sort(function(a, b) {
-    return (rank[a.state] - rank[b.state]) || (b.activity - a.activity)
-  })
+  return ordered(jobs, ["stalled", "failed", "unknown", "running", "done", "ended"])
 }
 
 function finishedIds(jobs) {
