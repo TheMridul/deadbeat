@@ -233,6 +233,7 @@ pub fn new_id() -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     #[test]
     fn round_trips_and_makes_the_log_directory() {
@@ -428,6 +429,29 @@ mod tests {
         let err = store.update(|_| fs::create_dir(store.path()).unwrap()).unwrap_err();
         assert!(err.starts_with("cannot save "), "{err}");
         assert_eq!(names(dir.path()), ["jobs.json", "jobs.lock", "logs"]);
+    }
+
+    #[test]
+    fn a_save_that_happened_is_never_reported_as_failed() {
+        // `deadbeat run` stops the job it has just started when it cannot be
+        // saved, so an error after the rename would cost a saved job its life.
+        // Someone clearing the state directory by hand is what comes between.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let done = AtomicBool::new(false);
+        let failures: Vec<String> = thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !done.load(Relaxed) {
+                        let _ = fs::remove_file(store.path());
+                    }
+                });
+            }
+            let failures = (0..5000).filter_map(|_| store.update(|_| ()).err()).collect();
+            done.store(true, Relaxed);
+            failures
+        });
+        assert_eq!(failures, [""; 0]);
     }
 
     /// Checks that an update is refused, before its change is even tried, with
