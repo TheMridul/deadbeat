@@ -621,6 +621,33 @@ fn killing_the_pid_of_a_job_stops_its_command() {
 }
 
 #[test]
+fn killing_the_saved_pid_with_sigkill_leaves_the_command_running() {
+    let machine = Machine::new();
+    let command = ["sh", "-c", "echo $$; exec sleep 300"].map(String::from);
+    let job = machine.launch("kill9", 20, &command, None);
+    wait_until("the command says its pid", || log_of(&job).ends_with('\n'));
+    let command_pid: i64 = log_of(&job).trim().parse().unwrap();
+
+    signal_pid(&job, libc::SIGKILL);
+    wait_until("the saved pid ends", || probe::start_ticks(job.job.number("pid")).is_empty());
+    let command_alive = !probe::start_ticks(command_pid).is_empty();
+    let reported = machine.check();
+    let state = job.state();
+    println!(
+        "kill9 before: saved_pid_alive=false command_alive={command_alive} reported={reported:?} state={state}"
+    );
+
+    assert!(command_alive, "the command unexpectedly died");
+    assert_eq!(reported, ["kill9 failed"]);
+    assert_eq!(state, "failed");
+
+    // The test owns both PIDs. Clean up the orphan only at the end.
+    assert!(command_pid > 1);
+    // SAFETY: this PID was printed by the command this test started.
+    unsafe { libc::kill(command_pid as libc::pid_t, libc::SIGKILL) };
+}
+
+#[test]
 fn a_job_told_to_stop_is_not_over_until_its_command_is() {
     let machine = Machine::new();
     let (orders, worker) = machine.worker_command("train");
