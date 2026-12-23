@@ -923,3 +923,30 @@ fn every_notification_goes_out_though_nobody_reads_what_check_says() {
     assert!(calls.contains("one has ended") && calls.contains("two has ended"), "{calls}");
     assert_eq!(code, Some(0));
 }
+
+#[test]
+fn a_parent_that_ignores_its_children_changes_nothing() {
+    use std::os::unix::process::CommandExt;
+    // An ignored SIGCHLD is inherited, and then the kernel reaps every child
+    // itself: nobody can learn how the probe or notify-send ended.
+    let sandbox = Sandbox::new();
+    sandbox.script("bin/notify-send", "echo \"$*\" >> \"$0.calls\"");
+    sandbox.script("bin/aws", "echo '{\"state\": \"stopped\"}'");
+    json_of(&mut sandbox.command(&["add", "ec2", "--name", "box", "--instance", "i-1", "--json"]));
+    for _ in 0..2 {
+        let mut check = sandbox.command(&["check", "--json"]);
+        // SAFETY: signal is async-signal-safe, which is all pre_exec requires.
+        unsafe {
+            check.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let (code, out, err) = finish(&mut check);
+        assert_eq!(code, Some(0), "{err}");
+        let job = &serde_json::from_str::<Value>(&out).unwrap()[0];
+        assert_eq!((&job["state"], &job["unsent"]), (&Value::from("ended"), &Value::from("")), "{job} {err}");
+    }
+    let calls = std::fs::read_to_string(sandbox.path("bin/notify-send.calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+}
