@@ -1685,6 +1685,16 @@ mod tests {
         assert!(!settings.contains("controlpath"), "{settings}");
     }
 
+    #[test]
+    fn a_remote_command_in_the_ssh_configuration_does_not_stop_the_check() {
+        // Often `tmux attach`, to land in a session at every login.
+        let config = format!("{EXPIRED_PROXY}RemoteCommand tmux attach\nRequestTTY yes\n");
+        let Some(output) = through_ssh(&config, &[]) else { return };
+        // As far as the proxy, not refused before it connects.
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("Your session has expired"), "{err}");
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
