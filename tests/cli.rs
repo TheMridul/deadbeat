@@ -997,3 +997,49 @@ fn a_failure_message_with_a_nul_is_still_announced() {
     let calls = std::fs::read_to_string(sandbox.path("bin/notify-send.calls")).unwrap_or_default();
     assert!(calls.ends_with("k failed Bad byte here\n"), "{calls:?} {err}");
 }
+
+#[test]
+fn an_option_the_command_does_not_take_is_refused() {
+    let sandbox = Sandbox::new();
+    let ssh = ["add", "ssh", "--name", "n", "--host", "box", "--log", "x"];
+    for (args, option, command) in [
+        // Meant for add ssh: this would run it here.
+        (&["run", "--host", "box", "--", "touch", "started"][..], "--host", "run"),
+        // Would list every job, not the one asked about.
+        (&["list", "--name", "x"], "--name", "list"),
+        (&["check", "--name", "x"], "--name", "check"),
+        (&["remove", "ffffff", "--name", "x"], "--name", "remove"),
+        (&["skill", "install", "--output", "here"], "--output", "skill install"),
+        (&[&ssh[..], &["--branch", "b"]].concat(), "--branch", "add ssh"),
+        (&["add", "git", "--name", "n", "--repo", "me/lab", "--region", "r"], "--region", "add git"),
+        // These two never stall.
+        (&["add", "ec2", "--name", "n", "--instance", "i-1", "--stall", "5"], "--stall", "add ec2"),
+        (&["add", "kaggle", "--name", "n", "--kernel", "me/k", "--stall", "5"], "--stall", "add kaggle"),
+        // Said before what is missing, which the option may be a slip for.
+        (&["add", "ec2", "--name", "n", "--host", "box"], "--host", "add ec2"),
+    ] {
+        let message = format!("deadbeat: {option} does not apply to {command}; see deadbeat help\n");
+        assert_eq!(finish(&mut sandbox.command(args)), (Some(1), String::new(), message), "{args:?}");
+    }
+    for args in [&["list", "--", "touch", "started"][..], &[&ssh[..], &["--", "touch", "started"]].concat()] {
+        let message = "deadbeat: only run takes a command after --\n".to_string();
+        assert_eq!(finish(&mut sandbox.command(args)), (Some(1), String::new(), message), "{args:?}");
+    }
+    assert!(!sandbox.path("state").exists());
+    assert!(!sandbox.path("home/.agents").exists());
+    assert!(!sandbox.path("work/started").exists());
+}
+
+#[test]
+fn help_and_version_answer_whatever_else_is_asked() {
+    // Nothing is at stake, and deadbeat help run is a fair question.
+    let sandbox = Sandbox::new();
+    let help = finish(&mut sandbox.command(&["help"]));
+    for args in [&["help", "run"][..], &["help", "--name", "x"], &["list", "--name", "x", "--help"]] {
+        assert_eq!(finish(&mut sandbox.command(args)), help, "{args:?}");
+    }
+    let version = finish(&mut sandbox.command(&["version"]));
+    for args in [&["version", "x"][..], &["list", "--name", "x", "--version"]] {
+        assert_eq!(finish(&mut sandbox.command(args)), version, "{args:?}");
+    }
+}
