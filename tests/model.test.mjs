@@ -85,6 +85,11 @@ test("a value too long to keep whole is never used cut short", () => {
   assert.deepEqual(Model.parseJobs(file(ids.map((id) => ({ id })))).map((job) => job.id), ids)
 })
 
+test("a branch that is not proper text has no page, and opening it does not throw", () => {
+  const [job] = Model.parseJobs(file([{ id: "a", kind: "git", spec: { repo: "o/r", branch: "a\ud83d" } }]))
+  assert.equal(Model.followCommand(job), null)
+})
+
 test("problems sort first and the bar counts them", () => {
   const jobs = Model.parseJobs(file([
     { id: "a", state: "done", activity: 5 },
