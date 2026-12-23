@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::ops::RangeInclusive;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -131,44 +132,61 @@ pub fn complain(message: &str) {
     let _ = writeln!(io::stderr(), "deadbeat: {message}");
 }
 
+/// Text from a job as it is safe to print: without escape sequences, which can
+/// move the cursor or set the title, other control characters, and those that
+/// show the text around them in another order. A sequence without its end
+/// takes nothing else with it.
 fn terminal_text(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\x1b' {
-            i += 1;
-            if chars.get(i) == Some(&'[') {
-                i += 1;
-                while i < chars.len() {
-                    let final_byte = chars[i];
-                    i += 1;
-                    if ('@'..='~').contains(&final_byte) {
-                        break;
-                    }
-                }
-            } else if chars.get(i) == Some(&']') {
-                i += 1;
-                while i < chars.len() {
-                    if chars[i] == '\x07' {
-                        i += 1;
-                        break;
-                    }
-                    if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'\\') {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-            } else if i < chars.len() {
-                i += 1;
+    /// Drops the characters in a range from the start of some text.
+    fn past(text: &str, range: RangeInclusive<char>) -> &str {
+        text.trim_start_matches(|c| range.contains(&c))
+    }
+    /// Drops one such character, if it is there.
+    fn past_one(text: &str, range: RangeInclusive<char>) -> &str {
+        text.strip_prefix(|c| range.contains(&c)).unwrap_or(text)
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        // What an escape starts is told by the character after it, or by one
+        // control character that stands for the two.
+        let escape = match c {
+            '\x1b' => {
+                let next = rest.chars().next().filter(|next| (' '..='~').contains(next));
+                rest = &rest[next.map_or(0, char::len_utf8)..];
+                next
             }
-            continue;
+            '\u{80}'..='\u{9f}' => char::from_u32(u32::from(c) - 0x40),
+            _ => None,
+        };
+        match escape {
+            // Colours and cursor moves.
+            Some('[') => {
+                rest = past(past(rest, '0'..='?'), ' '..='/');
+                rest = past_one(rest, '@'..='~');
+            }
+            // A title, a link or an image, up to a BEL or the next escape.
+            // Those are dropped in their turn.
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                if let Some(end) = rest.find(['\x07', '\x1b', '\u{9c}']) {
+                    rest = &rest[end..];
+                }
+            }
+            // A character set, say.
+            Some(' '..='/') => {
+                rest = past(rest, ' '..='/');
+                rest = past_one(rest, '0'..='~');
+            }
+            Some(_) => {}
+            None => {
+                let reorders = matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+                if !c.is_control() && !reorders {
+                    out.push(c);
+                }
+            }
         }
-        if !chars[i].is_control() {
-            out.push(chars[i]);
-        }
-        i += 1;
     }
     out
 }
