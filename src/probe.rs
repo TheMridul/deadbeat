@@ -204,8 +204,12 @@ pub fn command(job: &Job) -> Option<Command> {
             // No shared connection: with ControlPersist the proxy runs in a
             // background master, and an SSM host's "session has expired"
             // error from aws never reaches us, leaving only "Connection closed".
+            // ControlPath=none also keeps off a connection already open, which
+            // ControlMaster=no alone would still use.
             // -- so a host such as -oProxyCommand=... is never read as an option.
-            let mut args = owned(&["-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "--"]);
+            let options = ["BatchMode=yes", "ConnectTimeout=30", "ControlMaster=no", "ControlPath=none"];
+            let mut args: Vec<String> = options.iter().flat_map(|option| owned(&["-o", option])).collect();
+            args.push("--".into());
             args.push(job.text("host").into());
             // The login shell may be fish, which cannot read this script.
             args.push(format!("sh -c {}", login_shell_quote(&script)));
@@ -748,7 +752,8 @@ mod tests {
         let dashes = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[dashes + 1], "-oProxyCommand=evil");
         // Nobody is there to type a password, and a dead host is given up on.
-        assert_eq!(args[..dashes], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=30"]);
+        let options = ["BatchMode=yes", "ConnectTimeout=30", "ControlMaster=no", "ControlPath=none"];
+        assert_eq!(args[..dashes], options.map(|option| ["-o", option]).concat());
     }
 
     #[test]
