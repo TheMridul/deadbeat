@@ -679,7 +679,18 @@ mod tests {
 
     #[test]
     fn terminal_text_removes_control_characters() {
-        assert_eq!(terminal_text("safe\x1b[31mred\x07\tline\nnext"), "saferedlinenext");
+        assert_eq!(terminal_text("safe\x1b[31mred\x07\tline\nnext"), "safered line next");
+    }
+
+    #[test]
+    fn terminal_text_keeps_words_apart() {
+        for (text, shown) in [
+            ("sh -c 'set -e\n\tmake\r\n'", "sh -c 'set -e make '"),
+            ("Add\tthe loader", "Add the loader"),
+            ("epoch 1\x1b[K\n\x1b[1mepoch 2", "epoch 1 epoch 2"),
+        ] {
+            assert_eq!(terminal_text(text), shown, "{text:?}");
+        }
     }
 
     #[test]
