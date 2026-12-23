@@ -1952,8 +1952,10 @@ mod tests {
                 evaluate(&mut job, code, &out, &err, now);
                 prop_assert!(STATES.contains(&job.state.as_str()), "{}", job.state);
                 prop_assert_eq!(job.checked, now);
-                // A log can hold NULs, and notify-send cannot be given one.
-                prop_assert!(kind != "ssh" || !job.detail.contains('\0'), "{:?}", job.detail);
+                // A log can hold NULs, and notify-send cannot be given one. A
+                // commit subject may keep a tab.
+                prop_assert!(!job.detail.contains(|c: char| c.is_control() && c != '\t'), "{:?}", job.detail);
+                prop_assert!(job.detail.chars().count() <= 230, "{:?}", job.detail);
             }
 
             #[test]
@@ -1983,6 +1985,26 @@ mod tests {
                 let line = last_line(&text);
                 prop_assert!(line.chars().count() <= 200);
                 prop_assert!(!line.contains(['\n', '\r', '\0']), "{:?}", line);
+            }
+
+            #[test]
+            fn a_line_is_clean_and_cleaning_it_again_changes_nothing(
+                pieces in prop::collection::vec(
+                    prop_oneof![
+                        prop::sample::select(vec![
+                            "\x1b", "\x1b[", "\x1b]0;", "\x1b\\", "\x1bP", "\x07", "\t", "\r", "\n", "\0", "\u{9b}", " ",
+                            "31", ";", "m", "(", "B", "\\", "]", "k",
+                        ]).prop_map(String::from),
+                        "[ -~é]{0,60}",
+                        any::<String>(),
+                    ],
+                    0..30,
+                ),
+            ) {
+                let line = last_line(pieces.concat().as_bytes());
+                prop_assert!(!line.contains(char::is_control), "{:?}", line);
+                prop_assert_eq!(line.trim(), line.as_str());
+                prop_assert_eq!(last_line(line.as_bytes()), line);
             }
 
             #[test]
