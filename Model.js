@@ -15,6 +15,12 @@ function text(value, limit) {
   return typeof value === "string" ? value.slice(0, limit || MAX_TEXT) : ""
 }
 
+// Text that names a file, host, page or job. Cut short it would name another,
+// so past the limit it is as good as missing.
+function exact(value, limit) {
+  return typeof value === "string" && value.length <= limit ? value : ""
+}
+
 // Text for a label, which would grow by a line for each newline in it. A
 // command is often a whole script.
 function line(value, limit) {
@@ -44,14 +50,13 @@ function installCommand() {
     + "cd deadbeat-" + BACKEND + "/pkgbuild && makepkg -si"
 }
 
-function source(job) {
-  var s = job.spec
-  if (job.kind === "local") return line(s.command)
-  if (job.kind === "ssh") return line(s.host) + ":" + line(s.log)
-  if (job.kind === "ec2") return line(s.instance)
-  if (job.kind === "git") return line(s.repo) + "@" + line(s.branch)
-  if (job.kind === "kaggle") return line(s.kernel)
-  return job.kind
+function source(kind, s) {
+  if (kind === "local") return line(s.command)
+  if (kind === "ssh") return line(s.host) + ":" + line(s.log)
+  if (kind === "ec2") return line(s.instance)
+  if (kind === "git") return line(s.repo) + "@" + line(s.branch)
+  if (kind === "kaggle") return line(s.kernel)
+  return kind
 }
 
 // jobs.json text to a clean list. Bad JSON is no jobs, never an exception.
@@ -69,14 +74,15 @@ function parseJobs(raw) {
     if (!j || typeof j !== "object") continue
     var spec = j.spec && typeof j.spec === "object" ? j.spec : {}
     var job = {
-      id: text(j.id, 32),
+      id: exact(j.id, 255),
       name: line(j.name, 120),
-      kind: text(j.kind, 16),
+      kind: line(j.kind, 16),
       spec: {
-        command: text(spec.command), host: text(spec.host, 255), log: text(spec.log, 1024),
-        instance: text(spec.instance, 64), region: text(spec.region, 32),
-        repo: text(spec.repo, 200), branch: text(spec.branch, 255),
-        kernel: text(spec.kernel, 200)
+        // PATH_MAX is 4096
+        host: exact(spec.host, 255), log: exact(spec.log, 4096),
+        instance: exact(spec.instance, 64), region: exact(spec.region, 32),
+        repo: exact(spec.repo, 200), branch: exact(spec.branch, 255),
+        kernel: exact(spec.kernel, 200)
       },
       state: STATES.indexOf(j.state) >= 0 ? j.state : "unknown",
       detail: line(j.detail),
@@ -85,7 +91,7 @@ function parseJobs(raw) {
       created: number(j.created)
     }
     if (job.id === "") continue
-    job.source = source(job)
+    job.source = source(job.kind, spec)
     jobs.push(job)
   }
   if (jobs.length <= MAX_JOBS) return jobs
@@ -157,9 +163,9 @@ function followCommand(job) {
   if (job.kind === "local" && s.log.charAt(0) === "/")
     return ["xdg-terminal-exec", "less", "+F", s.log]
   // No variable for the path: fish has no f=... to set one.
-  if (job.kind === "ssh" && s.host && s.host.charAt(0) !== "-")
+  if (job.kind === "ssh" && s.host && s.log && s.host.charAt(0) !== "-")
     return ["xdg-terminal-exec", "ssh", "-t", s.host, "tail -n 50 -f -- " + remotePath(s.log)]
-  if (job.kind === "git" && /^[\w.-]+\/[\w.-]+$/.test(s.repo))
+  if (job.kind === "git" && s.branch && /^[\w.-]+\/[\w.-]+$/.test(s.repo))
     return ["xdg-open", "https://github.com/" + s.repo + "/commits/" + encodeURIComponent(s.branch)]
   if (job.kind === "ec2" && /^i-[0-9a-f]+$/.test(s.instance)) {
     var region = /^[a-z0-9-]+$/.test(s.region) ? "?region=" + s.region : ""
