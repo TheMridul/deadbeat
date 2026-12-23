@@ -582,6 +582,31 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_read_is_not_the_end_of_the_output() {
+        /// Answers each read with the next of these.
+        struct Answers(Vec<std::io::Result<&'static [u8]>>);
+        impl Read for Answers {
+            fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let bytes = self.0.remove(0)?;
+                into[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        let error = |kind: std::io::ErrorKind| Err(std::io::Error::from(kind));
+        let kept = Mutex::new(Vec::new());
+        let interrupted = Answers(vec![Ok(b"one "), error(std::io::ErrorKind::Interrupted), Ok(b"two")]);
+        read_bounded(interrupted, 100, &kept);
+        assert_eq!(kept.into_inner().unwrap(), b"one two");
+        // Any other error will not go away by itself.
+        let kept = Mutex::new(Vec::new());
+        read_bounded(Answers(vec![Ok(b"one "), error(std::io::ErrorKind::Other), Ok(b"two")]), 100, &kept);
+        assert_eq!(kept.into_inner().unwrap(), b"one ");
+    }
+
+    #[test]
     fn a_program_can_neither_prompt_nor_page() {
         let (code, out, _) = sh("cat; echo \"[$GH_PROMPT_DISABLED][${AWS_PAGER-unset}][$DBUS_SESSION_BUS_ADDRESS]\"");
         assert_eq!((code, out.as_str()), (0, "[1][][unix:path=/nonexistent]\n"));
