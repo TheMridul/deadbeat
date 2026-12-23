@@ -607,6 +607,18 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_that_prints_without_end_is_read_to_its_end() {
+        // Far more than is kept, or than a pipe holds, on both streams.
+        let noise = "head -c 1000000 /dev/zero | tr '\\0' x";
+        let (code, out, err) = sh(&format!("echo first; {noise}; {{ {noise}; echo; echo why; }} >&2; exit 3"));
+        assert_eq!((code, out.len(), err.len()), (3, MAX_REMOTE_OUTPUT, MAX_REMOTE_OUTPUT));
+        // The answer is at the start of stdout, but the reason a check failed
+        // is the last line of stderr.
+        assert!(out.starts_with("first\n"), "{:?}", &out[..20]);
+        assert_eq!(probe::error_text(err.as_bytes(), code, true), "why");
+    }
+
+    #[test]
     fn a_program_can_neither_prompt_nor_page() {
         let (code, out, _) = sh("cat; echo \"[$GH_PROMPT_DISABLED][${AWS_PAGER-unset}][$DBUS_SESSION_BUS_ADDRESS]\"");
         assert_eq!((code, out.as_str()), (0, "[1][][unix:path=/nonexistent]\n"));
