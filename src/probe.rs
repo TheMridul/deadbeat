@@ -484,15 +484,16 @@ fn exit_code(path: &str) -> Option<i32> {
 /// not silence: without this, the first check after resume could call any
 /// job stalled whose log is older than the stall time.
 fn track_suspend(job: &mut Job, activity: i64, now: i64, asleep: i64) {
-    let slept = if job.suspend_seen < 0 { 0 } else { (asleep - job.suspend_seen).max(0) };
+    // Saturating: a jobs.json edited by hand can hold any number.
+    let slept = if job.suspend_seen < 0 { 0 } else { asleep.saturating_sub(job.suspend_seen).max(0) };
     job.suspend_seen = asleep;
     if activity == job.activity {
-        job.suspended += slept;
+        job.suspended = job.suspended.saturating_add(slept);
     } else {
         // The log was written some time since the last check, and only the
         // part of this check's sleep after that write can count. An earlier
         // time is a new write too: the clock may have been set back.
-        job.suspended = slept.min((now - activity).max(0));
+        job.suspended = slept.min(now.saturating_sub(activity).max(0));
     }
 }
 
@@ -528,7 +529,7 @@ pub fn evaluate_local(job: &mut Job, now: i64, asleep: i64) {
         // At least 1, as for ssh: 0 means no activity is known.
         let activity = mtime(&log).map_or(job.created, |time| time.max(1));
         track_suspend(job, activity, now, asleep);
-        mark_activity(job, activity, now - job.suspended);
+        mark_activity(job, activity, now.saturating_sub(job.suspended));
         return;
     }
     // The wrapper shell writes the exit code, so its absence means the job
@@ -2088,6 +2089,21 @@ mod tests {
                         prop_assert_eq!(job.suspended, asleep - slept_before);
                     }
                 }
+            }
+
+            #[test]
+            fn any_stored_job_can_be_tracked(
+                (created, activity, stall_minutes) in (any::<i64>(), any::<i64>(), any::<i64>()),
+                (suspended, suspend_seen) in (any::<i64>(), any::<i64>()),
+                same in any::<bool>(),
+                (now, asleep) in (any::<i64>(), any::<i64>()),
+            ) {
+                let created = if same { activity } else { created };
+                let mut job =
+                    Job { created, activity, stall_minutes, suspended, suspend_seen, ..alive(Path::new("/nonexistent")) };
+                evaluate_local(&mut job, now, asleep);
+                prop_assert!(["running", "stalled"].contains(&job.state.as_str()), "{}", job.state);
+                prop_assert_eq!((job.activity, job.checked, job.suspend_seen), (created, now, asleep));
             }
 
             #[test]
