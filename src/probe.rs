@@ -1889,6 +1889,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stored_number_out_of_range_does_not_crash_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = alive(dir.path());
+        let now = 1_800_000_000;
+        // From a jobs.json edited by hand. With no log, the job is as old as
+        // its created says.
+        for extreme in [i64::MIN, -1, 0, i64::MAX] {
+            for (name, mut job) in [
+                ("suspended", Job { suspended: extreme, activity: 7, created: 7, ..job.clone() }),
+                ("suspended, then sleep", Job { suspended: extreme, suspend_seen: 5, ..job.clone() }),
+                ("suspend_seen", Job { suspend_seen: extreme, ..job.clone() }),
+                ("created", Job { created: extreme, suspend_seen: 5, ..job.clone() }),
+                ("activity", Job { activity: extreme, ..job.clone() }),
+                ("stall_minutes", Job { stall_minutes: extreme, ..job.clone() }),
+            ] {
+                let checked = std::panic::catch_unwind(move || {
+                    evaluate_local(&mut job, now, 900);
+                    job.state
+                });
+                assert!(checked.is_ok_and(|state| state == "running" || state == "stalled"), "{name}: {extreme}");
+            }
+        }
+        // A pid no process can have is no process.
+        for pid in [i64::MIN, -1, 0, i64::MAX] {
+            let mut job = job.clone();
+            job.spec.insert("pid".into(), json!(pid));
+            evaluate_local(&mut job, now, 900);
+            assert_eq!(job.state, "failed", "{pid}");
+        }
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
