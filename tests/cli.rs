@@ -893,3 +893,164 @@ fn jobs_seen_from_a_directory_like_a_home(home: Option<&str>) -> Value {
 fn without_a_home_the_working_directory_is_not_used() {
     assert_eq!(jobs_seen_from_a_directory_like_a_home(None), Value::Array(vec![]));
 }
+
+#[test]
+fn errors_nobody_can_read_never_panic() {
+    let sandbox = Sandbox::new();
+    for (args, code) in [(&["lst"][..], 1), (&[], 1), (&["remove", "ffffff"], 1)] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(finish(sandbox.command(args).stderr(writer)).0, Some(code), "{args:?}");
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        assert_eq!(finish(sandbox.command(args).stderr(full)).0, Some(code), "{args:?}");
+    }
+}
+
+#[test]
+fn every_notification_goes_out_though_nobody_reads_what_check_says() {
+    // As in deadbeat check 2>&1 | head -1. Each is claimed before the first is
+    // sent, so one that is not sent now never is.
+    let sandbox = Sandbox::new();
+    sandbox.script("bin/notify-send", "echo \"$*\" >> \"$0.calls\"");
+    sandbox.script("bin/aws", "echo '{\"state\": \"stopped\"}'");
+    for name in ["one", "two"] {
+        json_of(&mut sandbox.command(&["add", "ec2", "--name", name, "--instance", "i-1", "--json"]));
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let (code, _, _) = finish(sandbox.command(&["check"]).stderr(writer));
+    let calls = std::fs::read_to_string(sandbox.path("bin/notify-send.calls")).unwrap();
+    assert!(calls.contains("one has ended") && calls.contains("two has ended"), "{calls}");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn a_parent_that_ignores_its_children_changes_nothing() {
+    use std::os::unix::process::CommandExt;
+    // An ignored SIGCHLD is inherited, and then the kernel reaps every child
+    // itself: nobody can learn how the probe or notify-send ended.
+    let sandbox = Sandbox::new();
+    sandbox.script("bin/notify-send", "echo \"$*\" >> \"$0.calls\"");
+    sandbox.script("bin/aws", "echo '{\"state\": \"stopped\"}'");
+    json_of(&mut sandbox.command(&["add", "ec2", "--name", "box", "--instance", "i-1", "--json"]));
+    for _ in 0..2 {
+        let mut check = sandbox.command(&["check", "--json"]);
+        // SAFETY: signal is async-signal-safe, which is all pre_exec requires.
+        unsafe {
+            check.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let (code, out, err) = finish(&mut check);
+        assert_eq!(code, Some(0), "{err}");
+        let job = &serde_json::from_str::<Value>(&out).unwrap()[0];
+        assert_eq!((&job["state"], &job["unsent"]), (&Value::from("ended"), &Value::from("")), "{job} {err}");
+    }
+    let calls = std::fs::read_to_string(sandbox.path("bin/notify-send.calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+}
+
+#[test]
+fn no_message_carries_an_escape_sequence() {
+    use std::os::unix::ffi::OsStrExt;
+    let sandbox = Sandbox::new();
+    let odd = "a\x1b]0;title\x07b\u{202e}\x1b[2J";
+    let host = format!("{odd}host");
+    let safe = |text: &str| !text.chars().any(|c| (c.is_control() && c != '\n') || c == '\u{202e}');
+    for args in [
+        &["run", "--name", odd, "--", "true"][..],
+        &["add", "ssh", "--name", odd, "--host", &host, "--log", "x"],
+        &["add", "kaggle", "--name", "k", "--kernel", "me/k", "--kaggle", odd],
+        &["remove", odd],
+        &["list", odd],
+        &["--"],
+        &[odd],
+        &[&format!("--{odd}")],
+        // Its job has ended, so the check announces it, and then cannot.
+        &["check"],
+        &["list"],
+    ] {
+        if args == ["check"] {
+            let jobs = json_of(&mut sandbox.command(&["list", "--json"]));
+            wait_for(jobs[0]["spec"]["exit"].as_str().unwrap());
+        }
+        let (_, out, err) = finish(&mut sandbox.command(args));
+        assert!(safe(&out) && safe(&err), "{args:?}: {out:?} {err:?}");
+        assert!(args == ["--"] || out.contains("ab") || err.contains("ab"), "{args:?}: {out:?} {err:?}");
+    }
+    let (_, _, err) = finish(sandbox.command(&[]).arg(std::ffi::OsStr::from_bytes(b"\x1b[2J\xe9")));
+    assert!(safe(&err), "{err:?}");
+}
+
+#[test]
+fn a_failure_message_with_a_nul_is_still_announced() {
+    // No argument can hold a NUL, so notify-send would never start.
+    let sandbox = Sandbox::new();
+    sandbox.script("bin/notify-send", "echo \"$*\" >> \"$0.calls\"");
+    sandbox.script(
+        "bin/kaggle",
+        r#"printf 'me/k has status "KernelWorkerStatus.ERROR"\nFailure message: "Bad\0 byte \033[31mhere"\n'"#,
+    );
+    json_of(&mut sandbox.command(&["add", "kaggle", "--name", "k", "--kernel", "me/k", "--json"]));
+    let (_, _, err) = finish(&mut sandbox.command(&["check"]));
+    let calls = std::fs::read_to_string(sandbox.path("bin/notify-send.calls")).unwrap_or_default();
+    assert!(calls.ends_with("k failed Bad byte here\n"), "{calls:?} {err}");
+}
+
+#[test]
+fn an_option_the_command_does_not_take_is_refused() {
+    let sandbox = Sandbox::new();
+    let ssh = ["add", "ssh", "--name", "n", "--host", "box", "--log", "x"];
+    for (args, option, command) in [
+        // Meant for add ssh: this would run it here.
+        (&["run", "--host", "box", "--", "touch", "started"][..], "--host", "run"),
+        // Would list every job, not the one asked about.
+        (&["list", "--name", "x"], "--name", "list"),
+        (&["check", "--name", "x"], "--name", "check"),
+        (&["remove", "ffffff", "--name", "x"], "--name", "remove"),
+        (&["skill", "install", "--output", "here"], "--output", "skill install"),
+        (&[&ssh[..], &["--branch", "b"]].concat(), "--branch", "add ssh"),
+        (&["add", "git", "--name", "n", "--repo", "me/lab", "--region", "r"], "--region", "add git"),
+        // These two never stall.
+        (&["add", "ec2", "--name", "n", "--instance", "i-1", "--stall", "5"], "--stall", "add ec2"),
+        (&["add", "kaggle", "--name", "n", "--kernel", "me/k", "--stall", "5"], "--stall", "add kaggle"),
+        // Said before what is missing, which the option may be a slip for.
+        (&["add", "ec2", "--name", "n", "--host", "box"], "--host", "add ec2"),
+    ] {
+        let message = format!("deadbeat: {option} does not apply to {command}; see deadbeat help\n");
+        assert_eq!(finish(&mut sandbox.command(args)), (Some(1), String::new(), message), "{args:?}");
+    }
+    for args in [&["list", "--", "touch", "started"][..], &[&ssh[..], &["--", "touch", "started"]].concat()] {
+        let message = "deadbeat: only run takes a command after --\n".to_string();
+        assert_eq!(finish(&mut sandbox.command(args)), (Some(1), String::new(), message), "{args:?}");
+    }
+    assert!(!sandbox.path("state").exists());
+    assert!(!sandbox.path("home/.agents").exists());
+    assert!(!sandbox.path("work/started").exists());
+}
+
+#[test]
+fn help_and_version_answer_whatever_else_is_asked() {
+    // Nothing is at stake, and deadbeat help run is a fair question.
+    let sandbox = Sandbox::new();
+    let help = finish(&mut sandbox.command(&["help"]));
+    for args in [&["help", "run"][..], &["help", "--name", "x"], &["list", "--name", "x", "--help"]] {
+        assert_eq!(finish(&mut sandbox.command(args)), help, "{args:?}");
+    }
+    let version = finish(&mut sandbox.command(&["version"]));
+    for args in [&["version", "x"][..], &["list", "--name", "x", "--version"]] {
+        assert_eq!(finish(&mut sandbox.command(args)), version, "{args:?}");
+    }
+}
+
+#[test]
+fn a_kaggle_on_the_path_that_cannot_run_is_passed_over() {
+    // As a shell does; each check would fail with Permission denied.
+    let sandbox = Sandbox::new();
+    std::fs::create_dir(sandbox.path("notes")).unwrap();
+    std::fs::write(sandbox.path("notes/kaggle"), "a list of kernels").unwrap();
+    let mut add = sandbox.command(&["add", "kaggle", "--name", "k", "--kernel", "me/k", "--json"]);
+    add.env("PATH", format!("{}:{}", sandbox.path("notes").display(), sandbox.path("bin").display()));
+    assert_eq!(json_of(&mut add)["spec"]["cli"], sandbox.path("bin/kaggle").to_str().unwrap());
+}
