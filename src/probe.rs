@@ -1822,6 +1822,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn titles_links_and_short_escapes_are_dropped_from_a_line() {
+        for (text, line) in [
+            // A terminal title, ended either way.
+            ("\x1b]0;user@box: ~\x07step 9", "step 9"),
+            ("step 9\x1b]2;training\x1b\\", "step 9"),
+            ("\x1bktraining\x1b\\step 9", "step 9"),
+            // A link, as gcc, cargo, ls and gh print them.
+            ("see \x1b]8;;https://a.b/c?d=1\x1b\\the docs\x1b]8;;\x1b\\ now", "see the docs now"),
+            ("see \x1b]8;id=1;https://a.b/c\x07the docs\x1b]8;;\x07 now", "see the docs now"),
+            // Text for tmux or a graphics protocol, which ends only at ESC \.
+            ("\x1bPtmux;x\x07y\x1b\\step\x1b_Gf=100;AAAA\x1b\\ 9", "step 9"),
+            // Save and restore the cursor, keypad modes, up a line, reset.
+            ("\x1b7step\x1b8 \x1b=9\x1b> of\x1bM 10\x1bc", "step 9 of 10"),
+            // Any charset, for either set.
+            ("\x1b(0\x1b)Bstep\x1b*B\x1b%G 9\x1b#8", "step 9"),
+        ] {
+            assert_eq!(last_line(format!("step 8\n{text}\n").as_bytes()), line, "{text:?}");
+        }
+        // Nothing but a title: the line before says more.
+        assert_eq!(last_line(b"step 8\n\x1b]0;user@box\x07\n"), "step 8");
+    }
+
+    #[test]
+    fn an_escape_sequence_cut_short_takes_no_text_with_it() {
+        for (text, line) in [
+            // The log ends in the middle of one, as it is being written.
+            ("step 9\x1b", "step 9"),
+            ("step 9\x1b[", "step 9"),
+            ("step 9\x1b[38;5", "step 9"),
+            ("step 9\x1b(", "step 9"),
+            // Or it stops making sense.
+            ("\x1b[3é step 9", "é step 9"),
+            ("\x1b[1\x1b[32mstep 9", "step 9"),
+            ("\x1b(\x1b[mstep 9", "step 9"),
+            ("\x1b\x1b[mstep 9", "step 9"),
+            ("\x1bé step 9", "é step 9"),
+            // A title that never ends may have the line's text in it.
+            ("\x1b]0;step 9", "step 9"),
+            ("\x1b]0;step\x1b[32m 9", "step 9"),
+            ("\x1b]", "step 8"),
+        ] {
+            assert_eq!(last_line(format!("step 8\n{text}\n").as_bytes()), line, "{text:?}");
+        }
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
