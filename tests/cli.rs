@@ -1043,3 +1043,14 @@ fn help_and_version_answer_whatever_else_is_asked() {
         assert_eq!(finish(&mut sandbox.command(args)), version, "{args:?}");
     }
 }
+
+#[test]
+fn a_kaggle_on_the_path_that_cannot_run_is_passed_over() {
+    // As a shell does; each check would fail with Permission denied.
+    let sandbox = Sandbox::new();
+    std::fs::create_dir(sandbox.path("notes")).unwrap();
+    std::fs::write(sandbox.path("notes/kaggle"), "a list of kernels").unwrap();
+    let mut add = sandbox.command(&["add", "kaggle", "--name", "k", "--kernel", "me/k", "--json"]);
+    add.env("PATH", format!("{}:{}", sandbox.path("notes").display(), sandbox.path("bin").display()));
+    assert_eq!(json_of(&mut add)["spec"]["cli"], sandbox.path("bin/kaggle").to_str().unwrap());
+}
