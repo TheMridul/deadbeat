@@ -212,3 +212,63 @@ for (const shell of ["sh", "fish"]) {
     }
   })
 }
+
+test("whatever is in the file, the jobs are typed, capped and safe to open", () => {
+  // mulberry32: the same numbers on every run.
+  let seed = 20261224
+  const random = () => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32
+  }
+  const below = (n) => Math.floor(random() * n)
+  const pick = (list) => list[below(list.length)]
+  const pieces = ["a", "/", "~/", "-", "'", "\\", '"', "$(id)", "\n", "\u0000", "\u001b[1m", "\u202e", "\u2028", "🚀", "\ud83d", "\ude80",
+    "%", "#", " ", "i-0abc", "o/r", "..", "x".repeat(299), "🚀".repeat(130)]
+  const words = () => Array.from({ length: random() < 0.6 ? 1 : below(6) }, () => pick(pieces)).join("")
+  const odd = [null, true, 0, -1, 1.5, 1e308, -1e308, [], ["a"], {}, { length: 3 }, "", "__proto__", "constructor", "toString"]
+  const value = () => (random() < 0.5 ? words() : pick(odd))
+  const object = (keys) => Object.fromEntries(keys.filter(() => random() < 0.8).map((key) => [key, value()]))
+  const job = () => {
+    if (random() < 0.05) return pick(odd)
+    const made = object(["id", "name", "kind", "state", "detail", "activity", "checked", "created", "spec"])
+    if (random() < 0.8) made.kind = pick(["local", "ssh", "ec2", "git", "kaggle"])
+    if (random() < 0.8) made.state = pick(["running", "stalled", "done", "failed", "ended", "unknown"])
+    if (random() < 0.8) made.spec = object(["command", "host", "log", "instance", "region", "repo", "branch", "kernel"])
+    return made
+  }
+  const limits = { id: 255, name: 120, kind: 16, state: 7, detail: 300, source: 601 }
+  let opened = 0
+  for (let round = 0; round < 1500; round++) {
+    let raw = file(Array.from({ length: random() < 0.02 ? 250 : below(8) }, job)).replace(/1e\+308/g, () => pick(["1e308", "1e999"]))
+    if (random() < 0.2) raw = raw.slice(0, below(raw.length))
+    const jobs = Model.parseJobs(raw)
+    assert.ok(jobs.length <= 200)
+    for (const job of jobs) {
+      for (const [key, limit] of Object.entries(limits)) {
+        assert.equal(typeof job[key], "string", key)
+        assert.ok(job[key].length <= limit, `${key} has ${job[key].length} characters`)
+        if (key !== "id") assert.doesNotMatch(job[key], /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/, key)
+      }
+      assert.ok(job.id !== "")
+      for (const key of ["activity", "checked", "created"]) assert.ok(Number.isInteger(job[key]), key)
+      for (const text of Object.values(job.spec)) assert.equal(typeof text, "string")
+      const command = Model.followCommand(job)
+      if (command === null) continue
+      opened++
+      assert.ok(command.every((word) => typeof word === "string" && word.isWellFormed()), String(command))
+      if (command[0] === "xdg-open") {
+        assert.equal(command.length, 2)
+        assert.match(new URL(command[1]).host, /^(github\.com|console\.aws\.amazon\.com|www\.kaggle\.com)$/)
+      } else {
+        assert.ok(command[1] === "less" ? command[3].startsWith("/") : command[1] === "ssh" && !command[3].startsWith("-"), String(command))
+      }
+    }
+    assert.deepEqual(Model.sorted(jobs).map((job) => job.id).sort(), jobs.map((job) => job.id).sort())
+    const { attention, total, checked, ...counts } = Model.summary(jobs)
+    assert.equal(total, jobs.length)
+    assert.equal(Object.values(counts).reduce((sum, count) => sum + count), total)
+  }
+  assert.ok(opened > 50, `only ${opened} jobs could be opened`)
+})
