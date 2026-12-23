@@ -894,6 +894,32 @@ mod tests {
         wait_until("the command stopping", || probe::start_ticks(pid().unwrap()).is_empty());
     }
 
+    #[test]
+    fn a_job_that_cannot_be_saved_is_stopped_even_if_it_ignores_being_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state"));
+        let pid_file = dir.path().join("pid");
+        let pid = || fs::read_to_string(&pid_file).ok().and_then(|text| text.strip_suffix('\n')?.parse::<i64>().ok());
+        let clock = Hook(|| {
+            wait_until("the command's pid", || pid().is_some());
+            fs::write(store.path(), "{").unwrap();
+            5000
+        });
+        let command = strings(&["sh", "-c", "trap '' HUP TERM; echo $$ > pid; exec sleep 30"]);
+        assert!(message(start(&store, "x", &command, dir.path(), 20, &clock)).contains("is damaged"));
+        let pid = pid().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !probe::start_ticks(pid).is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let stopped = probe::start_ticks(pid).is_empty();
+        if !stopped {
+            // SAFETY: kill has no memory effects; this is the command above.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(stopped, "it runs on, and nobody watches it");
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
