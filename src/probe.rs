@@ -1876,6 +1876,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_progress_bar_that_clears_itself_still_says_something() {
+        // tqdm with leave=False pads its line with spaces, others erase it.
+        let bar = "\r 50%|██  |\r100%|████|";
+        for clear in ["\r         \r", "\r\x1b[K", "\r\x1b[2K\r"] {
+            // As on a terminal, the line before the bar is the last one left.
+            assert_eq!(last_line(format!("saved\n{bar}{clear}").as_bytes()), "saved", "{clear:?}");
+            // With no other line, which is all of a long bar's log that is
+            // read, the bar beats nothing.
+            assert_eq!(last_line(format!("{bar}{clear}").as_bytes()), "100%|████|", "{clear:?}");
+        }
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
