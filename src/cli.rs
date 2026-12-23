@@ -631,6 +631,54 @@ mod tests {
     }
 
     #[test]
+    fn terminal_text_keeps_what_follows_a_broken_sequence() {
+        for (text, shown) in [
+            // Cut short, as a detail is after 200 characters.
+            ("epoch 3 \x1b[31", "epoch 3 "),
+            ("epoch 3 \x1b", "epoch 3 "),
+            ("a\x1b[31नमस्ते duniya", "aनमस्ते duniya"),
+            ("a\x1b[\x1b[1mbold", "abold"),
+            ("a\x1béb", "aéb"),
+            // No terminator, so what follows is as likely the text as a title.
+            ("\x1b]0;title and the rest", "0;title and the rest"),
+            ("\u{9d}0;title and the rest", "0;title and the rest"),
+        ] {
+            assert_eq!(terminal_text(text), shown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_text_drops_whole_sequences() {
+        for (text, shown) in [
+            ("\x1b[1;38:5:9mred\x1b[0m", "red"),
+            ("\x1b[?25l\x1b[2 qon", "on"),
+            // tput sgr0 switches the character set first.
+            ("a\x1b(B\x1b[mb", "ab"),
+            ("a\x1b7b\x1b8", "ab"),
+            ("a\x1b]0;title\x07b", "ab"),
+            ("a\x1b]8;;http://x\x1b\\b\x1b]8;;\x1b\\", "ab"),
+            ("a\x1bPq#0\x1b\\b", "ab"),
+            // The same with the one-character introducers and terminator.
+            ("a\u{9b}31mb", "ab"),
+            ("a\u{9d}0;title\u{9c}b", "ab"),
+            ("a\x1b]0;title\u{9c}b", "ab"),
+            ("a\u{90}q#0\x1b\\b", "ab"),
+        ] {
+            assert_eq!(terminal_text(text), shown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_text_keeps_every_script_but_no_reordering() {
+        // Shown as "(box:x)  done" on a terminal that reorders text.
+        assert_eq!(terminal_text("\u{202e}enod\u{202c} \u{2067}x\u{2069}"), "enod x");
+        // Joiners and direction marks belong to the text in these.
+        for text in ["क्‍ष र्‌क नमस्ते", "שלום\u{200f}! עולם", "سلام دنیا می‌خواهم", "naïve 日本語 👩‍🔬 — ½"] {
+            assert_eq!(terminal_text(text), text);
+        }
+    }
+
+    #[test]
     fn json_and_help_count_on_either_side_of_the_command() {
         for args in [["--json", "list"], ["list", "--json"]] {
             let o = parse(&strings(&args)).unwrap();
@@ -838,6 +886,24 @@ mod tests {
                 if let Err(message) = parse(&args) {
                     prop_assert!(!message.is_empty());
                 }
+            }
+
+            #[test]
+            fn terminal_text_never_reaches_past_its_own_letters(
+                text in prop_oneof![
+                    any::<String>(),
+                    "[\x1b\x07\n\u{80}-\u{9f}\u{202a}-\u{202e}\u{2066}-\u{2069}\\[\\]P(;0-9mé\\\\ ]{0,24}",
+                ],
+                plain in "[^\\p{C}]{0,12}",
+            ) {
+                let shown = terminal_text(&text);
+                let reorders = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+                prop_assert!(!shown.chars().any(|c| c.is_control() || reorders(c)), "{:?}", shown);
+                // What is left holds nothing more to drop.
+                prop_assert_eq!(terminal_text(&shown), &shown[..]);
+                // Plain text comes through whole, also ahead of anything else.
+                prop_assert_eq!(terminal_text(&plain), &plain[..]);
+                prop_assert_eq!(terminal_text(&(plain.clone() + &text)), plain + &shown);
             }
 
             #[test]
