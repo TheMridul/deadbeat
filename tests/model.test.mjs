@@ -63,6 +63,28 @@ test("a long list keeps the jobs that still matter", () => {
   assert.ok(!jobs.some((job) => job.id === "failed0"))
 })
 
+test("a value too long to keep whole is never used cut short", () => {
+  const parse = (kind, spec) => Model.parseJobs(file([{ id: "a", kind, spec }]))[0]
+  const open = (kind, spec) => Model.followCommand(parse(kind, spec))
+  // Each of these cut short is another job, file, host or page. Paths may have 4096 bytes.
+  const long = "/" + "d/".repeat(2000) + "run.log"
+  assert.ok(open("local", { log: long })[3] === long, "the path of a local log was cut")
+  assert.ok(open("ssh", { host: "box", log: long })[4].endsWith("/run.log'"))
+  assert.equal(open("local", { log: "/" + "x".repeat(5000) }), null)
+  assert.equal(open("ssh", { host: "box", log: "/" + "x".repeat(5000) }), null)
+  assert.equal(open("ssh", { host: "h".repeat(300), log: "/a" }), null)
+  assert.equal(open("git", { repo: "o/" + "r".repeat(300), branch: "main" }), null)
+  assert.equal(open("git", { repo: "o/r", branch: "b".repeat(300) }), null)
+  assert.equal(open("ec2", { instance: "i-" + "0".repeat(100) }), null)
+  assert.equal(open("kaggle", { kernel: "me/" + "k".repeat(300) }), null)
+  assert.ok(open("ec2", { instance: "i-0abc", region: "r".repeat(100) })[1].includes("home#Instance"))
+  // What it watches is still shown.
+  assert.equal(parse("ssh", { host: "box", log: "/" + "x".repeat(5000) }).source.length, 4 + 300)
+
+  const ids = ["abcdef", "abcdef".repeat(8), "abcdef".repeat(8) + "x"]
+  assert.deepEqual(Model.parseJobs(file(ids.map((id) => ({ id })))).map((job) => job.id), ids)
+})
+
 test("problems sort first and the bar counts them", () => {
   const jobs = Model.parseJobs(file([
     { id: "a", state: "done", activity: 5 },
