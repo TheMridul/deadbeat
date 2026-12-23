@@ -12,7 +12,9 @@ var BACKEND = "0.4.1"
 var STATES = ["running", "stalled", "done", "failed", "ended", "unknown"]
 
 function text(value, limit) {
-  return typeof value === "string" ? value.slice(0, limit || MAX_TEXT) : ""
+  if (typeof value !== "string") return ""
+  // An emoji is two units of a string, and half of one shows as a box.
+  return value.slice(0, limit || MAX_TEXT).replace(/[\ud800-\udbff]$/, "")
 }
 
 // Text that names a file, host, page or job. Cut short it would name another,
