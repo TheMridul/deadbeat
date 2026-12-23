@@ -207,7 +207,15 @@ pub fn command(job: &Job) -> Option<Command> {
             // ControlPath=none also keeps off a connection already open, which
             // ControlMaster=no alone would still use.
             // -- so a host such as -oProxyCommand=... is never read as an option.
-            let options = ["BatchMode=yes", "ConnectTimeout=30", "ControlMaster=no", "ControlPath=none"];
+            // RemoteCommand=none: ssh refuses to run our script beside a command
+            // from the user's configuration.
+            let options = [
+                "BatchMode=yes",
+                "ConnectTimeout=30",
+                "ControlMaster=no",
+                "ControlPath=none",
+                "RemoteCommand=none",
+            ];
             let mut args: Vec<String> = options.iter().flat_map(|option| owned(&["-o", option])).collect();
             args.push("--".into());
             args.push(job.text("host").into());
@@ -752,7 +760,8 @@ mod tests {
         let dashes = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[dashes + 1], "-oProxyCommand=evil");
         // Nobody is there to type a password, and a dead host is given up on.
-        let options = ["BatchMode=yes", "ConnectTimeout=30", "ControlMaster=no", "ControlPath=none"];
+        let options =
+            ["BatchMode=yes", "ConnectTimeout=30", "ControlMaster=no", "ControlPath=none", "RemoteCommand=none"];
         assert_eq!(args[..dashes], options.map(|option| ["-o", option]).concat());
     }
 
