@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::ops::RangeInclusive;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -332,6 +333,7 @@ fn utf8(path: &Path) -> Result<String, String> {
 /// PATH rarely has the virtualenv that holds it: --kaggle if given, else
 /// kaggle on PATH, else ./.venv/bin/kaggle.
 fn kaggle_cli(given: Option<&str>) -> Result<String, String> {
+    let runs = |path: &PathBuf| fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     let found = match given {
         Some(path) => Some(absolute(path)?),
         None => std::env::var_os("PATH")
@@ -339,7 +341,7 @@ fn kaggle_cli(given: Option<&str>) -> Result<String, String> {
             .flat_map(std::env::split_paths)
             .map(|dir| dir.join("kaggle"))
             .chain(std::path::absolute(".venv/bin/kaggle").ok())
-            .find(|path| path.is_file()),
+            .find(runs),
     };
     match found {
         // A relative PATH entry such as . gives a relative path, which the
@@ -601,7 +603,6 @@ pub fn main(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
     use super::*;
