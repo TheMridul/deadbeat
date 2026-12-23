@@ -950,3 +950,50 @@ fn a_parent_that_ignores_its_children_changes_nothing() {
     let calls = std::fs::read_to_string(sandbox.path("bin/notify-send.calls")).unwrap();
     assert_eq!(calls.lines().count(), 1, "{calls}");
 }
+
+#[test]
+fn no_message_carries_an_escape_sequence() {
+    let sandbox = Sandbox::new();
+    let odd = "a\x1b]0;title\x07b\u{202e}\x1b[2J";
+    let host = format!("{odd}host");
+    let safe = |text: &str| !text.chars().any(|c| (c.is_control() && c != '\n') || c == '\u{202e}');
+    for args in [
+        &["run", "--name", odd, "--", "true"][..],
+        &["add", "ssh", "--name", odd, "--host", &host, "--log", "x"],
+        &["add", "kaggle", "--name", "k", "--kernel", "me/k", "--kaggle", odd],
+        &["remove", odd],
+        &["list", odd],
+        &["--"],
+        &[odd],
+        &[&format!("--{odd}")],
+        // Its job has ended, so the check announces it, and then cannot.
+        &["check"],
+        &["list"],
+    ] {
+        if args == ["check"] {
+            let jobs = json_of(&mut sandbox.command(&["list", "--json"]));
+            wait_for(jobs[0]["spec"]["exit"].as_str().unwrap());
+        }
+        let (_, out, err) = finish(&mut sandbox.command(args));
+        assert!(safe(&out) && safe(&err), "{args:?}: {out:?} {err:?}");
+        assert!(args == ["--"] || out.contains("ab") || err.contains("ab"), "{args:?}: {out:?} {err:?}");
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let (_, _, err) = finish(sandbox.command(&[]).arg(std::ffi::OsStr::from_bytes(b"\x1b[2J\xe9")));
+    assert!(safe(&err), "{err:?}");
+}
+
+#[test]
+fn a_failure_message_with_a_nul_is_still_announced() {
+    // No argument can hold a NUL, so notify-send would never start.
+    let sandbox = Sandbox::new();
+    sandbox.script("bin/notify-send", "echo \"$*\" >> \"$0.calls\"");
+    sandbox.script(
+        "bin/kaggle",
+        r#"printf 'me/k has status "KernelWorkerStatus.ERROR"\nFailure message: "Bad\0 byte \033[31mhere"\n'"#,
+    );
+    json_of(&mut sandbox.command(&["add", "kaggle", "--name", "k", "--kernel", "me/k", "--json"]));
+    let (_, _, err) = finish(&mut sandbox.command(&["check"]));
+    let calls = std::fs::read_to_string(sandbox.path("bin/notify-send.calls")).unwrap_or_default();
+    assert!(calls.ends_with("k failed Bad byte here\n"), "{calls:?} {err}");
+}
