@@ -56,7 +56,15 @@ fn run(command: &probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
     run_within(command, Duration::from_secs(60), Duration::from_secs(10))
 }
 
-fn read_bounded(mut pipe: impl Read, limit: usize, kept: &Mutex<Vec<u8>>) {
+/// Which end of an output to keep when there is too much of it.
+#[derive(Clone, Copy)]
+enum Keep {
+    First,
+    Last,
+}
+
+/// Reads a pipe to its end, keeping at most `limit` bytes of it in `kept`.
+fn read_bounded(mut pipe: impl Read, limit: usize, keep: Keep, kept: &Mutex<Vec<u8>>) {
     let mut chunk = [0u8; 8192];
     loop {
         match pipe.read(&mut chunk) {
@@ -64,8 +72,17 @@ fn read_bounded(mut pipe: impl Read, limit: usize, kept: &Mutex<Vec<u8>>) {
             Ok(0) | Err(_) => break,
             Ok(read) => {
                 let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                let room = limit.saturating_sub(kept.len());
-                kept.extend(bounded_output(&chunk[..read], room));
+                match keep {
+                    Keep::First => {
+                        let room = limit.saturating_sub(kept.len());
+                        kept.extend(bounded_output(&chunk[..read], room));
+                    }
+                    Keep::Last => {
+                        kept.extend(&chunk[..read]);
+                        let extra = kept.len().saturating_sub(limit);
+                        kept.drain(..extra);
+                    }
+                }
             }
         }
     }
@@ -80,13 +97,13 @@ struct Output {
 }
 
 impl Output {
-    fn read(pipe: impl Read + Send + 'static) -> Self {
+    fn read(pipe: impl Read + Send + 'static, keep: Keep) -> Self {
         let kept = Arc::new(Mutex::new(Vec::new()));
         let (done, reading) = mpsc::channel();
         let into = Arc::clone(&kept);
         thread::spawn(move || {
             let _done: Sender<()> = done;
-            read_bounded(pipe, MAX_REMOTE_OUTPUT, &into);
+            read_bounded(pipe, MAX_REMOTE_OUTPUT, keep, &into);
         });
         Output { kept, reading }
     }
@@ -126,8 +143,10 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
     }
     match process.spawn() {
         Ok(mut child) => {
-            let stdout = child.stdout.take().map(Output::read);
-            let stderr = child.stderr.take().map(Output::read);
+            // An answer comes first on stdout. On stderr the last line says why
+            // the check failed, whatever was printed before it.
+            let stdout = child.stdout.take().map(|pipe| Output::read(pipe, Keep::First));
+            let stderr = child.stderr.take().map(|pipe| Output::read(pipe, Keep::Last));
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break status,
@@ -598,11 +617,11 @@ mod tests {
         let error = |kind: ErrorKind| Err(std::io::Error::from(kind));
         let kept = Mutex::new(Vec::new());
         let interrupted = Answers(vec![Ok(b"one "), error(ErrorKind::Interrupted), Ok(b"two")]);
-        read_bounded(interrupted, 100, &kept);
+        read_bounded(interrupted, 100, Keep::First, &kept);
         assert_eq!(kept.into_inner().unwrap(), b"one two");
         // Any other error will not go away by itself.
         let kept = Mutex::new(Vec::new());
-        read_bounded(Answers(vec![Ok(b"one "), error(ErrorKind::Other), Ok(b"two")]), 100, &kept);
+        read_bounded(Answers(vec![Ok(b"one "), error(ErrorKind::Other), Ok(b"two")]), 100, Keep::First, &kept);
         assert_eq!(kept.into_inner().unwrap(), b"one ");
     }
 
