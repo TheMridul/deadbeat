@@ -893,3 +893,33 @@ fn jobs_seen_from_a_directory_like_a_home(home: Option<&str>) -> Value {
 fn without_a_home_the_working_directory_is_not_used() {
     assert_eq!(jobs_seen_from_a_directory_like_a_home(None), Value::Array(vec![]));
 }
+
+#[test]
+fn errors_nobody_can_read_never_panic() {
+    let sandbox = Sandbox::new();
+    for (args, code) in [(&["lst"][..], 1), (&[], 1), (&["remove", "ffffff"], 1)] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(finish(sandbox.command(args).stderr(writer)).0, Some(code), "{args:?}");
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        assert_eq!(finish(sandbox.command(args).stderr(full)).0, Some(code), "{args:?}");
+    }
+}
+
+#[test]
+fn every_notification_goes_out_though_nobody_reads_what_check_says() {
+    // As in deadbeat check 2>&1 | head -1. Each is claimed before the first is
+    // sent, so one that is not sent now never is.
+    let sandbox = Sandbox::new();
+    sandbox.script("bin/notify-send", "echo \"$*\" >> \"$0.calls\"");
+    sandbox.script("bin/aws", "echo '{\"state\": \"stopped\"}'");
+    for name in ["one", "two"] {
+        json_of(&mut sandbox.command(&["add", "ec2", "--name", name, "--instance", "i-1", "--json"]));
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let (code, _, _) = finish(sandbox.command(&["check"]).stderr(writer));
+    let calls = std::fs::read_to_string(sandbox.path("bin/notify-send.calls")).unwrap();
+    assert!(calls.contains("one has ended") && calls.contains("two has ended"), "{calls}");
+    assert_eq!(code, Some(0));
+}
