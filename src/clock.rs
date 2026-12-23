@@ -31,8 +31,11 @@ impl Clock for System {
 }
 
 /// Whole seconds from one reading to a later one, and 0 if it is not later.
+/// The parts of a second count: without them, clocks that tick over at
+/// different moments give a second more or less from one call to the next.
 fn seconds_between(from: libc::timespec, to: libc::timespec) -> i64 {
-    (to.tv_sec - from.tv_sec).max(0)
+    let borrow = i64::from(to.tv_nsec < from.tv_nsec);
+    (to.tv_sec - from.tv_sec - borrow).max(0)
 }
 
 #[cfg(test)]
