@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::thread;
 use std::time::Duration;
 
@@ -286,6 +287,75 @@ fn run(o: &Options) -> Result<(), String> {
     }
 }
 
+static SUPERVISOR_CHILD: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_to_child(signal: i32) {
+    let pid = SUPERVISOR_CHILD.load(Relaxed);
+    if pid > 1 {
+        // SAFETY: pid is a child this supervisor started, or 0 just before exit.
+        unsafe { libc::kill(pid, signal) };
+    }
+}
+
+fn run_supervisor(args: &[String]) -> ExitCode {
+    let Some(log) = args.get(1) else { return ExitCode::FAILURE };
+    let Some(exit) = args.get(2) else { return ExitCode::FAILURE };
+    let command = &args[3..];
+    let Some(program) = command.first() else { return ExitCode::FAILURE };
+
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        // SAFETY: this installs only the forwarding function, not a Rust closure.
+        unsafe { libc::signal(signal, forward_to_child as *const () as libc::sighandler_t) };
+    }
+
+    let mut log_file = match fs::OpenOptions::new().create(true).append(true).open(log) {
+        Ok(file) => file,
+        Err(_) => return ExitCode::FAILURE,
+    };
+    let stdout = match log_file.try_clone() {
+        Ok(file) => file,
+        Err(_) => return ExitCode::FAILURE,
+    };
+    let stderr = match log_file.try_clone() {
+        Ok(file) => file,
+        Err(_) => return ExitCode::FAILURE,
+    };
+    let mut child = Command::new(program);
+    child
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        child.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as u64, 0, 0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = match child.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = writeln!(log_file, "{error}");
+            let _ = fs::write(exit, "127");
+            return ExitCode::SUCCESS;
+        }
+    };
+    SUPERVISOR_CHILD.store(child.id() as i32, Relaxed);
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(_) => return ExitCode::SUCCESS,
+    };
+    SUPERVISOR_CHILD.store(0, Relaxed);
+    let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    let _ = fs::write(exit, code.to_string());
+    ExitCode::SUCCESS
+}
+
 /// Starts `command` in `cwd` in the background and adds it as a local job.
 pub fn start(
     store: &Store,
@@ -305,25 +375,25 @@ pub fn start(
     // failure never leaves it running unwatched.
     let (cwd_text, log_text, exit_text) = (utf8(cwd)?, utf8(&log)?, utf8(&exit)?);
 
-    // A small shell owns the command so its exit code lands in a file, which
-    // is how a later `deadbeat check` tells done from failed. Its own session
-    // keeps it alive when the terminal or agent that started it goes away.
-    //
-    // timeout's pid is the job's, because a shell cannot pass a signal on while
-    // it waits for a command: kill PID would end the shell and leave the
-    // command running unwatched. timeout signals the whole group, and with a
-    // limit of 0 it does nothing else. Running the command with & instead would
-    // make some shells ignore SIGINT in it for good.
-    let mut shell = Command::new("timeout");
+    // A small supervisor owns the command so its exit code lands in a file,
+    // which is how a later deadbeat check tells done from failed. It also
+    // owns the new session, so the terminal or agent that starts the job can
+    // go away. On Linux, PDEATHSIG makes SIGKILL of this direct saved pid kill
+    // the direct command too. It does not cover descendants that fork later.
+    // macOS has no PDEATHSIG; users must use a negative pid there.
+    let current = std::env::current_exe().map_err(|e| format!("could not find deadbeat: {e}"))?;
+    let executable = if current.file_name().is_some_and(|name| name == "deadbeat") {
+        current
+    } else {
+        current
+            .ancestors()
+            .filter_map(|parent| parent.join("deadbeat").is_file().then(|| parent.join("deadbeat")))
+            .next()
+            .unwrap_or_else(|| std::env::current_exe().unwrap_or(current))
+    };
+    let mut shell = Command::new(executable);
     shell
-        .args(["0", "sh"])
-        // The subshell keeps a builtin such as exit or exec from ending this
-        // shell before it writes the exit code. No variables: assigning one
-        // that the environment already has would change it for the command.
-        // The trap lets this shell outlive such a signal, to write the code
-        // once the command has ended; the command does not inherit it.
-        .args(["-c", r#"trap : TERM INT HUP QUIT; (shift 2; "$@") >"$1" 2>&1 </dev/null; echo $? >"$2""#])
-        .arg("deadbeat-run")
+        .arg("__deadbeat-run")
         .arg(&log)
         .arg(&exit)
         .args(command)
@@ -338,7 +408,7 @@ pub fn start(
             Ok(())
         });
     }
-    let child = shell.spawn().map_err(|e| format!("could not start timeout: {e}"))?;
+    let child = shell.spawn().map_err(|e| format!("could not start deadbeat supervisor: {e}"))?;
     let pid = i64::from(child.id());
     // A signal between the trap and the subshell would be lost, and the
     // command would start all the same. The subshell opens the log once it has
@@ -473,6 +543,9 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
 /// Runs one command line, without the program's name.
 pub fn main(args: &[String]) -> ExitCode {
+    if args.first().is_some_and(|arg| arg == "__deadbeat-run") {
+        return run_supervisor(args);
+    }
     match dispatch(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

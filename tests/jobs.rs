@@ -634,7 +634,7 @@ fn killing_the_saved_pid_with_sigkill_stops_the_command() {
     let reported = machine.check();
     let state = job.state();
     println!(
-        "kill9 before_fix: saved_pid_alive=false command_alive={command_alive} reported={reported:?} state={state}"
+        "kill9 after_fix: saved_pid_alive=false command_alive={command_alive} reported={reported:?} state={state}"
     );
 
     assert!(!command_alive, "the command still runs");

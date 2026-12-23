@@ -93,6 +93,20 @@ deadbeat list --json      # last known state, no probing
 deadbeat remove ID        # stop watching; the job keeps running
 ```
 
+To stop a local job, use the pid printed or saved with it:
+
+```sh
+kill PID        # asks the job to stop and lets it save and exit
+kill -9 PID     # on Linux, also stops the direct command immediately
+kill -9 -- -PID # stops the whole process group, including descendants
+```
+
+On Linux, `kill -9 PID` stops a direct command through the job supervisor.
+Commands or programs that fork descendants do not pass a Linux parent-death
+signal to their children, so `kill -9 -- -PID` is the reliable option for the
+whole group. macOS does not provide `PR_SET_PDEATHSIG`; use
+`kill -9 -- -PID` there, or `kill PID` for a graceful stop.
+
 ## The panel
 
 Click the bar icon, or bind `omarchy-shell deadbeat toggle` to a key. It
