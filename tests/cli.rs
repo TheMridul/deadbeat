@@ -953,6 +953,7 @@ fn a_parent_that_ignores_its_children_changes_nothing() {
 
 #[test]
 fn no_message_carries_an_escape_sequence() {
+    use std::os::unix::ffi::OsStrExt;
     let sandbox = Sandbox::new();
     let odd = "a\x1b]0;title\x07b\u{202e}\x1b[2J";
     let host = format!("{odd}host");
@@ -978,7 +979,6 @@ fn no_message_carries_an_escape_sequence() {
         assert!(safe(&out) && safe(&err), "{args:?}: {out:?} {err:?}");
         assert!(args == ["--"] || out.contains("ab") || err.contains("ab"), "{args:?}: {out:?} {err:?}");
     }
-    use std::os::unix::ffi::OsStrExt;
     let (_, _, err) = finish(sandbox.command(&[]).arg(std::ffi::OsStr::from_bytes(b"\x1b[2J\xe9")));
     assert!(safe(&err), "{err:?}");
 }

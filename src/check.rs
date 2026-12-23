@@ -136,6 +136,7 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // SAFETY: setsid is async-signal-safe, which is all pre_exec requires.
     unsafe {
         process.pre_exec(|| {
             libc::setsid();
@@ -150,24 +151,19 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
             let stderr = child.stderr.take().map(|pipe| Output::read(pipe, Keep::Last));
             let status = loop {
                 match child.try_wait() {
-                    Ok(Some(status)) => break status,
+                    Ok(Some(status)) => break Ok(status),
                     Ok(None) if started.elapsed() < limit + grace + Duration::from_secs(1) => {
                         thread::sleep(Duration::from_millis(10));
                     }
                     Ok(None) => {
                         // SAFETY: pid is a child started just above and > 1.
                         unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-                        break match child.wait() {
-                            Ok(status) => status,
-                            Err(_) => return (255, Vec::new(), b"probe crashed".to_vec()),
-                        };
+                        break child.wait();
                     }
-                    Err(_) => break match child.wait() {
-                        Ok(status) => status,
-                        Err(_) => return (255, Vec::new(), b"probe crashed".to_vec()),
-                    },
+                    Err(_) => break child.wait(),
                 }
             };
+            let Ok(status) = status else { return (255, Vec::new(), b"probe crashed".to_vec()) };
             let took = started.elapsed();
             // Something the probe left running, such as ssh's ControlPersist
             // master, may hold the pipes open for hours. What the probe itself
