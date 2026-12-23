@@ -1,6 +1,6 @@
 //! Checking every job at once, and the notifications that come out of it.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -60,13 +60,13 @@ fn read_bounded(mut pipe: impl Read, limit: usize, kept: &Mutex<Vec<u8>>) {
     let mut chunk = [0u8; 8192];
     loop {
         match pipe.read(&mut chunk) {
-            Ok(0) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Ok(0) | Err(_) => break,
             Ok(read) => {
                 let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
                 let room = limit.saturating_sub(kept.len());
                 kept.extend(bounded_output(&chunk[..read], room));
             }
-            Err(_) => break,
         }
     }
 }
@@ -595,14 +595,14 @@ mod tests {
                 Ok(bytes.len())
             }
         }
-        let error = |kind: std::io::ErrorKind| Err(std::io::Error::from(kind));
+        let error = |kind: ErrorKind| Err(std::io::Error::from(kind));
         let kept = Mutex::new(Vec::new());
-        let interrupted = Answers(vec![Ok(b"one "), error(std::io::ErrorKind::Interrupted), Ok(b"two")]);
+        let interrupted = Answers(vec![Ok(b"one "), error(ErrorKind::Interrupted), Ok(b"two")]);
         read_bounded(interrupted, 100, &kept);
         assert_eq!(kept.into_inner().unwrap(), b"one two");
         // Any other error will not go away by itself.
         let kept = Mutex::new(Vec::new());
-        read_bounded(Answers(vec![Ok(b"one "), error(std::io::ErrorKind::Other), Ok(b"two")]), 100, &kept);
+        read_bounded(Answers(vec![Ok(b"one "), error(ErrorKind::Other), Ok(b"two")]), 100, &kept);
         assert_eq!(kept.into_inner().unwrap(), b"one ");
     }
 
