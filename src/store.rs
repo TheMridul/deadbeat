@@ -7,7 +7,7 @@
 use std::collections::hash_map::RandomState;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -186,13 +186,18 @@ impl Store {
         let mut text = serde_json::to_string_pretty(&File_ { jobs: jobs.to_vec() })
             .map_err(|e| e.to_string())?;
         text.push('\n');
-        let saved = fs::write(&tmp, text)
+        // Private from the start, not made so after: once the rename is done the
+        // jobs are saved, and nothing may fail any more. A new file always,
+        // because one that a crash left behind keeps the mode it had.
+        let _ = fs::remove_file(&tmp);
+        let saved = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
-            .and_then(|()| fs::set_permissions(&tmp, Permissions::from_mode(0o600))
-                .map_err(|e| format!("cannot protect {}: {e}", tmp.display())))
-            .and_then(|()| fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display())))
-            .and_then(|()| fs::set_permissions(&path, Permissions::from_mode(0o600))
-                .map_err(|e| format!("cannot protect {}: {e}", path.display())));
+            .and_then(|()| fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display())));
         if saved.is_err() {
             // On a full disk every check would leave another one behind.
             let _ = fs::remove_file(&tmp);
