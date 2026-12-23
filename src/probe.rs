@@ -88,36 +88,44 @@ fn printable(text: &str) -> String {
     short.trim_end().into()
 }
 
-/// Drops CSI escape sequences such as colours and cursor moves, and the
-/// charset switch that `tput sgr0` prints before its reset.
+/// Drops terminal escape sequences: colours, cursor moves, charsets, titles
+/// and links.
 fn strip_ansi(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let charset = chars.get(i + 1) == Some(&'(') && chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric);
-        if chars[i] == '\x1b' && charset {
-            i += 3;
-            continue;
-        }
-        if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'[') {
-            let mut j = i + 2;
-            // Every parameter byte: digits, and the separators : ; < = > ?
-            while j < chars.len() && ('0'..='?').contains(&chars[j]) {
-                j += 1;
-            }
-            while j < chars.len() && (' '..='/').contains(&chars[j]) {
-                j += 1;
-            }
-            if j < chars.len() && ('@'..='~').contains(&chars[j]) {
-                i = j + 1;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
+    let mut parts = text.split('\x1b').peekable();
+    let mut out = parts.next().unwrap_or("").to_string();
+    while let Some(part) = parts.next() {
+        out += after_escape(part, parts.peek().is_some_and(|next| next.starts_with('\\')));
     }
     out
+}
+
+/// What is left of the text between an escape character and the next once the
+/// sequence it starts is dropped. `closed` is whether the next escape is the
+/// ESC \ that ends a string. A sequence cut short gives up only what can be
+/// no text of the line.
+fn after_escape(part: &str, closed: bool) -> &str {
+    let mut chars = part.chars();
+    let Some(kind) = chars.next() else { return "" };
+    let rest = chars.as_str();
+    let without_first = |text, last: fn(char) -> bool| str::strip_prefix(text, last).unwrap_or(text);
+    match kind {
+        '[' => {
+            // Every parameter byte: digits, and the separators : ; < = > ?
+            let rest = rest.trim_start_matches(|c| ('0'..='?').contains(&c));
+            let rest = rest.trim_start_matches(|c| (' '..='/').contains(&c));
+            without_first(rest, |c| ('@'..='~').contains(&c))
+        }
+        // Strings: a title or a link, which a bell may end too, and what
+        // tmux, graphics protocols and the like are sent.
+        ']' if rest.contains('\x07') => rest.split_once('\x07').map_or("", |(_, after)| after),
+        ']' | 'P' | 'X' | '^' | '_' | 'k' if closed => "",
+        ']' => rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(';'),
+        // A charset, as in the ESC ( B that `tput sgr0` prints before its reset.
+        ' '..='/' => without_first(rest, |c| ('0'..='~').contains(&c)),
+        // All that is defined of the two-character ones.
+        '0'..='_' | 'c' | 'n' | 'o' | '|' | '}' | '~' => rest,
+        _ => part,
+    }
 }
 
 /// Why a check failed, in one line. `aws` is whether AWS can be behind it
