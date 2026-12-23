@@ -1724,6 +1724,38 @@ mod tests {
         assert!(settings.contains("clearallforwardings yes\n"), "{settings}");
     }
 
+    #[test]
+    fn an_expired_password_on_an_ssh_host_is_not_an_aws_login() {
+        for (err, detail) in [
+            (
+                "WARNING: Your password has expired.\nPassword change required but no TTY available.\n",
+                "Password change required but no TTY available.",
+            ),
+            (
+                "All sessions are logged.\nYour account has expired; please contact your system administrator.\n",
+                "Your account has expired; please contact your system administrator.",
+            ),
+            ("Certificate invalid: expired\nHost key verification failed.\n", "Host key verification failed."),
+        ] {
+            let mut job = ssh();
+            evaluate(&mut job, 255, b"", err.as_bytes(), 5000);
+            assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", detail));
+        }
+        // What the AWS CLI says when it is the one that is signed out.
+        for err in [
+            "Your session has expired. Please reauthenticate using 'aws login'.",
+            "Error when retrieving token from sso: Token has expired and refresh failed",
+            "The SSO session associated with this profile has expired or is otherwise invalid.",
+            "An error occurred (ExpiredTokenException) when calling the StartSession operation: The security token \
+             included in the request is expired",
+        ] {
+            let mut job = ssh();
+            let err = format!("{err}\nConnection closed by UNKNOWN port 65535\n");
+            evaluate(&mut job, 255, b"", err.as_bytes(), 5000);
+            assert_eq!(job.detail, "AWS session ended; run aws login", "{err}");
+        }
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
