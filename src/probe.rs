@@ -1779,6 +1779,15 @@ mod tests {
         assert_eq!(last_line(b"\t12\t0.034\t\n"), "12 0.034");
     }
 
+    #[test]
+    fn a_line_of_control_characters_does_not_hide_the_one_before() {
+        // A script that rings the bell once it is done.
+        assert_eq!(last_line(b"saved the model\n\x07\n"), "saved the model");
+        assert_eq!(last_line(b"saved the model\n \x07 \x08\x1b\x7f\n"), "saved the model");
+        assert_eq!(last_line(b"\x07 saved the model \x07\n"), "saved the model");
+        assert_eq!(last_line(b"\x07\n"), "");
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
