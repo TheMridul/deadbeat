@@ -41,6 +41,15 @@ test("markup in a job stays text for the plain-text labels", () => {
   assert.equal(job.detail, evil)
 })
 
+test("text of many lines takes one line of the panel", () => {
+  // Agents start whole scripts: each of these lines made the row a line taller.
+  const [job] = Model.parseJobs(file([{
+    id: "a", name: "night\nrun", kind: "local", detail: "\tstep 1\r\n\u2028step\u00a02 \u001b\u0085",
+    spec: { command: "sh -c 'set -e\n  make\n\n  make check\n'" }
+  }]))
+  assert.deepEqual([job.name, job.detail, job.source], ["night run", "step 1 step 2", "sh -c 'set -e make make check '"])
+})
+
 test("problems sort first and the bar counts them", () => {
   const jobs = Model.parseJobs(file([
     { id: "a", state: "done", activity: 5 },
