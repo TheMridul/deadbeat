@@ -459,6 +459,77 @@ mod tests {
         assert_eq!(failures, [""; 0]);
     }
 
+    #[test]
+    fn what_a_crash_left_behind_is_neither_read_nor_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.update(|jobs| jobs.push(Job { id: "a".into(), ..Job::default() })).unwrap();
+        // One from another process, and one from a process that had this pid,
+        // which is longer than the next save and open to others.
+        let (other, own) = (".jobs.json.1", format!(".jobs.json.{}", std::process::id()));
+        fs::write(dir.path().join(other), r#"{"jobs": [{"id": "ha"#).unwrap();
+        fs::write(dir.path().join(&own), "x".repeat(100_000)).unwrap();
+        fs::set_permissions(dir.path().join(&own), Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(store.update(|jobs| jobs.len()), Ok(1));
+        assert_eq!(store.read().unwrap(), [Job { id: "a".into(), ..Job::default() }]);
+        assert_eq!(mode(store.path()), 0o600);
+        assert_eq!(names(dir.path()), [other, "jobs.json", "jobs.lock", "logs"]);
+    }
+
+    #[test]
+    fn a_linked_jobs_file_is_read_and_then_becomes_a_file_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state"));
+        let elsewhere = dir.path().join("dotfiles.json");
+        let before = r#"{"jobs": [{"id": "a"}]}"#;
+        fs::write(&elsewhere, before).unwrap();
+        fs::create_dir(dir.path().join("state")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, store.path()).unwrap();
+
+        // No job is lost, and commands do not end up in what may be a public
+        // repository. To keep the jobs elsewhere, link the directory.
+        store.update(|jobs| jobs.push(Job { id: "b".into(), ..Job::default() })).unwrap();
+        assert_eq!(store.read().unwrap().iter().map(|job| job.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(fs::symlink_metadata(store.path()).unwrap().is_file());
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), before);
+    }
+
+    #[test]
+    fn a_linked_state_directory_stays_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("disk");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("state")).unwrap();
+        Store::new(dir.path().join("state")).update(|jobs| jobs.push(Job::default())).unwrap();
+        assert_eq!(names(&elsewhere), ["jobs.json", "jobs.lock", "logs"]);
+        assert_eq!(mode(&elsewhere), 0o700);
+    }
+
+    #[test]
+    fn a_save_keeps_what_a_newer_version_put_in_a_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        fs::write(store.path(), r#"{"jobs": [{"id": "a", "kind": "slurm", "spec": {"queue": ["gpu", 2]}}]}"#).unwrap();
+        store.update(|_| ()).unwrap();
+        let jobs = store.read().unwrap();
+        assert_eq!((jobs[0].kind.as_str(), &jobs[0].spec["queue"]), ("slurm", &json!(["gpu", 2])));
+    }
+
+    #[test]
+    fn one_field_of_the_wrong_type_is_an_error_that_says_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        for field in [r#""name": null"#, r#""spec": []"#, r#""spec": null"#, r#""activity": "5""#, r#""id": 7"#] {
+            let text = format!("{{\"jobs\": [{{\"id\": \"ok\"}},\n{{{field}}}]}}");
+            fs::write(store.path(), &text).unwrap();
+            // Skipping the job would drop it at the next save.
+            let err = store.update(Vec::clear).unwrap_err();
+            assert!(err.contains("is damaged") && err.contains("at line 2"), "{field}: {err}");
+            assert_eq!(fs::read_to_string(store.path()).unwrap(), text);
+        }
+    }
+
     /// Checks that an update is refused, before its change is even tried, with
     /// a message that starts with `why` and names `path`.
     fn assert_refused(store: &Store, why: &str, path: &Path) {
