@@ -630,6 +630,7 @@ fn killing_the_saved_pid_with_sigkill_stops_the_command() {
 
     signal_pid(&job, libc::SIGKILL);
     wait_until("the saved pid ends", || probe::start_ticks(job.job.number("pid")).is_empty());
+    wait_until("the command ends", || probe::start_ticks(command_pid).is_empty());
     let command_alive = !probe::start_ticks(command_pid).is_empty();
     let reported = machine.check();
     let state = job.state();
