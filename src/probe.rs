@@ -1760,6 +1760,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_remote_log_may_start_with_a_dash() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("-run.log"), "step 9\n").unwrap();
+        // Relative to the login directory, so nothing comes before the dash.
+        let mut job = job("ssh", json!({"host": "box", "log": "-run.log"}));
+        let script = command(&job).unwrap().args.pop().unwrap();
+        let mut sh = std::process::Command::new("sh");
+        let output = sh.args(["-c", &script]).current_dir(dir.path()).output().unwrap();
+        evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"));
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
