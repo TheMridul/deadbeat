@@ -15,6 +15,12 @@ function text(value, limit) {
   return typeof value === "string" ? value.slice(0, limit || MAX_TEXT) : ""
 }
 
+// Text for a label, which would grow by a line for each newline in it. A
+// command is often a whole script.
+function line(value, limit) {
+  return typeof value === "string" ? text(value.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, " ").trim(), limit) : ""
+}
+
 function number(value) {
   return typeof value === "number" && isFinite(value) ? Math.floor(value) : 0
 }
@@ -40,11 +46,11 @@ function installCommand() {
 
 function source(job) {
   var s = job.spec
-  if (job.kind === "local") return text(s.command)
-  if (job.kind === "ssh") return text(s.host) + ":" + text(s.log)
-  if (job.kind === "ec2") return text(s.instance)
-  if (job.kind === "git") return text(s.repo) + "@" + text(s.branch)
-  if (job.kind === "kaggle") return text(s.kernel)
+  if (job.kind === "local") return line(s.command)
+  if (job.kind === "ssh") return line(s.host) + ":" + line(s.log)
+  if (job.kind === "ec2") return line(s.instance)
+  if (job.kind === "git") return line(s.repo) + "@" + line(s.branch)
+  if (job.kind === "kaggle") return line(s.kernel)
   return job.kind
 }
 
@@ -64,7 +70,7 @@ function parseJobs(raw) {
     var spec = j.spec && typeof j.spec === "object" ? j.spec : {}
     var job = {
       id: text(j.id, 32),
-      name: text(j.name, 120),
+      name: line(j.name, 120),
       kind: text(j.kind, 16),
       spec: {
         command: text(spec.command), host: text(spec.host, 255), log: text(spec.log, 1024),
@@ -73,7 +79,7 @@ function parseJobs(raw) {
         kernel: text(spec.kernel, 200)
       },
       state: STATES.indexOf(j.state) >= 0 ? j.state : "unknown",
-      detail: text(j.detail),
+      detail: line(j.detail),
       activity: number(j.activity),
       checked: number(j.checked),
       created: number(j.created)
