@@ -167,6 +167,12 @@ pub(crate) fn terminal_text(text: &str) -> String {
         // What an escape starts is told by the character after it, or by one
         // control character that stands for the two.
         let escape = match c {
+            // One space for a run of these, so a script's lines stay apart.
+            '\t' | '\n' | '\r' => {
+                rest = rest.trim_start_matches(['\t', '\n', '\r']);
+                out.push(' ');
+                continue;
+            }
             '\x1b' => {
                 let next = rest.chars().next().filter(|next| (' '..='~').contains(next));
                 rest = &rest[next.map_or(0, char::len_utf8)..];
