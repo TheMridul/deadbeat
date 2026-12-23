@@ -1795,6 +1795,32 @@ mod tests {
         assert_eq!(last_line(b"\x07\n"), "");
     }
 
+    #[test]
+    fn text_from_a_service_is_one_short_line_without_control_characters() {
+        let long = "x".repeat(300);
+        let cut = "x".repeat(200);
+        let mut git = job("git", json!({"repo": "o/r", "branch": "b"}));
+        evaluate(&mut git, 0, b"2026-11-09T07:14:28Z\t\x1b[31mFix\x1b[0m the\x07 loader\x1b[2J\n", b"", now());
+        let mut kaggle = job("kaggle", json!({"kernel": "me/k", "cli": "kaggle"}));
+        evaluate(&mut kaggle, 0, b"k has status \"error\"\nFailure message: \"\x1b[31mout of\x07 memory\x1b[0m\"\n", b"", 1);
+        let mut odd = kaggle.clone();
+        evaluate(&mut odd, 0, format!("k has status \"\x1b[1m{long}\"\n").as_bytes(), b"", 1);
+        let mut ec2 = job_with_instance();
+        evaluate(&mut ec2, 0, br#"{"state":"stopped","reason":"User\u001b[31m initiated\n(spot)\u0007"}"#, b"", 1);
+        let mut wordy = job_with_instance();
+        evaluate(&mut wordy, 0, format!(r#"{{"state":"stopped","reason":"{long}"}}"#).as_bytes(), b"", 1);
+        assert_eq!(
+            [&git, &kaggle, &odd, &ec2, &wordy].map(|job| job.detail.as_str()),
+            [
+                "Fix the loader",
+                "out of memory",
+                &format!("Unexpected Kaggle status {cut}"),
+                "stopped: User initiated (spot)",
+                &format!("stopped: {cut}"),
+            ]
+        );
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
