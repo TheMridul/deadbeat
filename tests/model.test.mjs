@@ -90,6 +90,11 @@ test("a branch that is not proper text has no page, and opening it does not thro
   assert.equal(Model.followCommand(job), null)
 })
 
+test("a label is not cut inside a character", () => {
+  const [job] = Model.parseJobs(file([{ id: "a", name: "x" + "🚀".repeat(100), detail: "🚀".repeat(200) }]))
+  assert.deepEqual([job.name, job.detail], ["x" + "🚀".repeat(59), "🚀".repeat(150)])
+})
+
 test("problems sort first and the bar counts them", () => {
   const jobs = Model.parseJobs(file([
     { id: "a", state: "done", activity: 5 },
