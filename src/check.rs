@@ -181,7 +181,8 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
             let code = if killed && took >= limit { 124 } else { status.code().unwrap_or(255) };
             let err = match code {
                 124 => format!("Timed out after {} seconds", limit.as_secs_f64()).into_bytes(),
-                127 => format!("{} not found", command.program).into_bytes(),
+                // Only timeout(1) saying so means the probe itself is missing.
+                127 if error.starts_with(b"timeout: ") => format!("{} not found", command.program).into_bytes(),
                 _ => error,
             };
             (code, output, err)
