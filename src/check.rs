@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::cli::complain;
 use crate::clock::Clock;
 use crate::probe;
 use crate::store::{Job, Store};
@@ -266,7 +267,7 @@ pub fn record(store: &Store, results: &[Job], clock: &impl Clock) -> Result<(), 
                 .map_err(|e| format!("cannot create {dir}: {e}"))
                 .and_then(|()| crate::cli::start(store, &name, &command, Path::new(&dir), 60, clock));
             if let Err(message) = started {
-                eprintln!("deadbeat: cannot fetch the output of {}: {message}", job.name);
+                complain(&format!("cannot fetch the output of {}: {message}", job.name));
             }
         }
     }
@@ -327,11 +328,11 @@ fn notify(job: &Job) -> bool {
     // out; --json output on stdout stays clean.
     match status {
         Ok(status) if status.success() => {
-            eprintln!("deadbeat: notified \"{}\"", title(job));
+            complain(&format!("notified \"{}\"", title(job)));
             return true;
         }
-        Ok(status) => eprintln!("deadbeat: notify-send failed ({status}) for \"{}\"; will retry", title(job)),
-        Err(e) => eprintln!("deadbeat: cannot run notify-send ({e}) for \"{}\"; will retry", title(job)),
+        Ok(status) => complain(&format!("notify-send failed ({status}) for \"{}\"; will retry", title(job))),
+        Err(e) => complain(&format!("cannot run notify-send ({e}) for \"{}\"; will retry", title(job))),
     }
     false
 }

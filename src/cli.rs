@@ -125,6 +125,12 @@ fn say(text: &str) -> Result<(), String> {
     }
 }
 
+/// Prints one line to stderr. Nobody reading it is no reason to stop: a check
+/// may still have notifications to send.
+pub fn complain(message: &str) {
+    let _ = writeln!(io::stderr(), "deadbeat: {message}");
+}
+
 fn terminal_text(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
@@ -503,7 +509,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
     match o.positional.first().map(String::as_str) {
         None => {
-            eprint!("{USAGE}");
+            let _ = io::stderr().write_all(USAGE.as_bytes());
             Err(String::new())
         }
         Some("help") => say(USAGE),
@@ -531,7 +537,7 @@ pub fn main(args: &[String]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             if !message.is_empty() {
-                eprintln!("deadbeat: {message}");
+                complain(&message);
             }
             ExitCode::FAILURE
         }
