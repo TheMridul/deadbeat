@@ -129,14 +129,14 @@ fn say(text: &str) -> Result<(), String> {
 /// Prints one line to stderr. Nobody reading it is no reason to stop: a check
 /// may still have notifications to send.
 pub fn complain(message: &str) {
-    let _ = writeln!(io::stderr(), "deadbeat: {message}");
+    let _ = writeln!(io::stderr(), "deadbeat: {}", terminal_text(message));
 }
 
 /// Text from a job as it is safe to print: without escape sequences, which can
 /// move the cursor or set the title, other control characters, and those that
 /// show the text around them in another order. A sequence without its end
 /// takes nothing else with it.
-fn terminal_text(text: &str) -> String {
+pub(crate) fn terminal_text(text: &str) -> String {
     /// Drops the characters in a range from the start of some text.
     fn past(text: &str, range: RangeInclusive<char>) -> &str {
         text.trim_start_matches(|c| range.contains(&c))
@@ -291,7 +291,7 @@ fn add(o: &Options) -> Result<(), String> {
     if o.json {
         print_json(&job_json(&job))
     } else {
-        say(&format!("Watching {} as {}\n", job.name, job.id))
+        say(&format!("Watching {} as {}\n", terminal_text(&job.name), job.id))
     }
 }
 
@@ -354,7 +354,8 @@ fn run(o: &Options) -> Result<(), String> {
     if o.json {
         print_json(&job_json(&job))
     } else {
-        say(&format!("Started {} as {} (pid {})\nLog: {}\n", job.name, job.id, job.number("pid"), job.text("log")))
+        let [name, log] = [&job.name, job.text("log")].map(terminal_text);
+        say(&format!("Started {name} as {} (pid {})\nLog: {log}\n", job.id, job.number("pid")))
     }
 }
 
@@ -500,7 +501,7 @@ fn remove(o: &Options) -> Result<(), String> {
     if o.json {
         print_json(&json!({"removed": id}))
     } else {
-        say(&format!("Stopped watching {id}\n"))
+        say(&format!("Stopped watching {}\n", terminal_text(id)))
     }
 }
 
@@ -516,7 +517,7 @@ fn install_skill(o: &Options) -> Result<(), String> {
     if o.json {
         print_json(&json!({"installed": path.to_string_lossy()}))
     } else {
-        say(&format!("Installed {}\n", path.display()))
+        say(&format!("Installed {}\n", terminal_text(&path.to_string_lossy())))
     }
 }
 

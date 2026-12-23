@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cli::complain;
+use crate::cli::{complain, terminal_text};
 use crate::clock::Clock;
 use crate::probe;
 use crate::store::{Job, Store};
@@ -308,9 +308,11 @@ pub fn title(job: &Job) -> String {
 
 /// notify-send's arguments. The -- matters: a log line such as "--- epoch 3"
 /// or "--help" is otherwise read as an option, and the notification is lost.
+/// So it is with a NUL, which no argument can hold.
 fn notify_args(job: &Job) -> Vec<String> {
     let urgency = if job.state == "failed" || job.state == "stalled" { "critical" } else { "normal" };
-    ["-a", "Deadbeat", "-i", "deadbeat", "-u", urgency, "--", &title(job), &job.detail].map(String::from).to_vec()
+    let [title, detail] = [&title(job), &job.detail].map(|text| terminal_text(text));
+    ["-a", "Deadbeat", "-i", "deadbeat", "-u", urgency, "--", &title, &detail].map(String::from).to_vec()
 }
 
 /// Whether the notification was shown.
