@@ -41,6 +41,8 @@ run completes or fails (a failed run's output holds its log), as a job of its
 own, so you hear when the download finishes too. Deadbeat finds the `kaggle`
 CLI on the PATH or in `./.venv/bin/` when you add the job, or takes
 `--kaggle PATH`, and uses the sign-in that CLI already has.
+The downloader does not pass Kaggle's forced-overwrite option, so existing
+files with matching names in `DIR` are left alone or reported as conflicts.
 
 Notifications go through `notify-send`, so Do Not Disturb silences them like
 any other app's. When one cannot be shown, say before the desktop has started,
@@ -92,6 +94,21 @@ deadbeat check --json     # probe everything now and notify
 deadbeat list --json      # last known state, no probing
 deadbeat remove ID        # stop watching; the job keeps running
 ```
+
+To stop a local job, use the pid printed or saved with it:
+
+```sh
+kill PID        # asks the job to stop and lets it save and exit
+kill -9 -- -PID # stops the whole process group, including descendants
+```
+
+`kill -9 PID` cannot propagate SIGKILL to a command that the printed timeout
+process started: it often leaves the command running unwatched. Use
+`kill -9 -- -PID` to signal the whole process group. `kill PID` stays the
+graceful option and lets the command save and exit.
+
+Process-group killing also works on macOS. Descendants need to belong to the
+job's session for `-- -PID` to reach them.
 
 ## The panel
 

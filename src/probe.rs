@@ -19,6 +19,9 @@ use crate::store::Job;
 /// prints first is skipped rather than read as the answer.
 const SSH_MARKER: &str = "@deadbeat";
 
+/// The most the ssh probe sends of a log's last lines.
+const SSH_LOG_BYTES: u32 = 16_384;
+
 pub struct Command {
     pub program: String,
     pub args: Vec<String>,
@@ -26,6 +29,23 @@ pub struct Command {
 
 pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// Quotes a word for whatever shell a remote user logs in with. fish reads a
+/// backslash inside single quotes as an escape and sh does not, so every
+/// backslash goes outside them, where both read two as one.
+fn login_shell_quote(text: &str) -> String {
+    let mut out = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\\') {
+            out += "'\\";
+            out.push(c);
+            out.push('\'');
+        } else {
+            out.push(c);
+        }
+    }
+    out + "'"
 }
 
 /// A path for a remote shell, keeping a leading ~/ working.
@@ -42,27 +62,40 @@ pub fn remote_path(path: &str) -> String {
 /// The last meaningful line of some output: after the last carriage return
 /// (progress bars), without colour codes, cut to 200 characters.
 pub fn last_line(text: &[u8]) -> String {
-    let text = String::from_utf8_lossy(text);
+    // The end of a long log may start inside a character, which leaves up to
+    // three bytes that are no use without the first.
+    let cut = text.iter().take(3).take_while(|byte| (0x80..0xc0).contains(*byte)).count();
+    let text = &text[cut..];
+    // A log truncated under its writer has a run of NULs, which no argument
+    // to notify-send can hold.
+    let text = String::from_utf8_lossy(text).replace('\0', "");
     for line in text.split('\n').rev() {
         let segment = line.split('\r').rfind(|s| !s.is_empty()).unwrap_or("");
         let cleaned = strip_ansi(segment);
         let trimmed = cleaned.trim();
         if !trimmed.is_empty() {
-            return trimmed.chars().take(200).collect();
+            return trimmed.chars().filter(|ch| !ch.is_control()).take(200).collect();
         }
     }
     String::new()
 }
 
-/// Drops CSI escape sequences such as colours and cursor moves.
+/// Drops CSI escape sequences such as colours and cursor moves, and the
+/// charset switch that `tput sgr0` prints before its reset.
 fn strip_ansi(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
+        let charset = chars.get(i + 1) == Some(&'(') && chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric);
+        if chars[i] == '\x1b' && charset {
+            i += 3;
+            continue;
+        }
         if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'[') {
             let mut j = i + 2;
-            while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == ';' || chars[j] == '?') {
+            // Every parameter byte: digits, and the separators : ; < = > ?
+            while j < chars.len() && ('0'..='?').contains(&chars[j]) {
                 j += 1;
             }
             while j < chars.len() && (' '..='/').contains(&chars[j]) {
@@ -129,7 +162,7 @@ pub fn start_ticks(pid: i64) -> String {
     // from the last ')'. Start time is field 22, the 20th after it.
     let Some(close) = stat.rfind(')') else { return String::new() };
     let fields: Vec<&str> = stat.get(close + 2..).unwrap_or("").split(' ').collect();
-    if matches!(fields.first(), Some(&"Z") | Some(&"X")) {
+    if matches!(fields.first(), Some(&("Z" | "X"))) {
         return String::new();
     }
     fields.get(19).unwrap_or(&"").to_string()
@@ -137,23 +170,35 @@ pub fn start_ticks(pid: i64) -> String {
 
 /// The command that checks a remote job. None for a local job.
 pub fn command(job: &Job) -> Option<Command> {
-    let owned = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let owned = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
     match job.kind.as_str() {
         "ssh" => {
             let pid = job.number("pid");
             // kill -0 also fails for a live process of another user (one run
-            // under sudo), so /proc has the last word where there is one.
+            // under sudo), so /proc has the last word where there is one. It
+            // also tells a zombie, unless another thread outlives the first.
+            // With no /proc, or one that hides other users' files, no State
+            // is found and the process counts as alive.
             let pid_check = if pid > 0 {
-                format!("if kill -0 {pid} 2>/dev/null || [ -d /proc/{pid} ]; then echo alive; else echo dead; fi")
+                format!(
+                    "p=/proc/{pid}; if {{ kill -0 {pid} 2>/dev/null || [ -d $p ]; }} && \
+                     {{ ! grep -qs \"^State:[[:space:]]*[ZX]\" $p/status || \
+                     grep -qs \"^State:[[:space:]]*[^ZX[:space:]]\" $p/task/*/status; }}; \
+                     then echo alive; else echo dead; fi"
+                )
             } else {
                 "echo -".into()
             };
-            // After the marker, one line each: the remote clock, the log's
+            // A blank line first, in case a login script printed one without its
+            // newline. After the marker, one line each: the remote clock, the log's
             // mtime (-1 when missing; -L so a latest.log symlink gives its
             // target's), whether the process lives, then the log's last lines.
+            // Those are cut by bytes too: a progress bar that only returns to
+            // the start of its line makes the whole log one line.
             let script = format!(
-                "f={}; echo {SSH_MARKER}; date +%s; if [ -e \"$f\" ]; then stat -L -c %Y \"$f\"; else echo -1; fi; \
-                 {pid_check}; [ -e \"$f\" ] && tail -n 3 \"$f\"; true",
+                "f={}; echo; echo {SSH_MARKER}; date +%s; \
+                 if [ -e \"$f\" ]; then stat -L -c %Y \"$f\"; else echo -1; fi; \
+                 {pid_check}; [ -e \"$f\" ] && tail -n 3 \"$f\" | tail -c {SSH_LOG_BYTES}; true",
                 remote_path(job.text("log"))
             );
             // No shared connection: with ControlPersist the proxy runs in a
@@ -162,7 +207,8 @@ pub fn command(job: &Job) -> Option<Command> {
             // -- so a host such as -oProxyCommand=... is never read as an option.
             let mut args = owned(&["-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "--"]);
             args.push(job.text("host").into());
-            args.push(script);
+            // The login shell may be fish, which cannot read this script.
+            args.push(format!("sh -c {}", login_shell_quote(&script)));
             Some(Command { program: "ssh".into(), args })
         }
         "ec2" => {
@@ -189,7 +235,13 @@ pub fn command(job: &Job) -> Option<Command> {
             program: "gh".into(),
             args: vec![
                 "api".into(),
-                format!("repos/{}/commits/{}", job.text("repo"), job.text("branch")),
+                // The only characters a branch name may hold that a URL reads as
+                // something else.
+                format!(
+                    "repos/{}/commits/{}",
+                    job.text("repo"),
+                    job.text("branch").replace('%', "%25").replace('#', "%23")
+                ),
                 "--jq".into(),
                 r#"[.commit.committer.date, (.commit.message|split("\n")[0])]|@tsv"#.into(),
             ],
@@ -199,19 +251,26 @@ pub fn command(job: &Job) -> Option<Command> {
 }
 
 fn parse_iso(text: &str) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(text.trim()).map(|t| t.timestamp()).unwrap_or(0)
+    chrono::DateTime::parse_from_rfc3339(text.trim()).map_or(0, |t| t.timestamp())
 }
 
 fn mark_activity(job: &mut Job, activity: i64, now: i64) {
     job.activity = activity;
     // Saturating: a huge --stall means never, not an overflow.
-    let quiet = activity > 0 && now - activity > job.stall_minutes.saturating_mul(60);
+    let quiet = activity > 0 && now.saturating_sub(activity) > job.stall_minutes.saturating_mul(60);
     job.state = if quiet { "stalled" } else { "running" }.into();
 }
 
 fn set(job: &mut Job, state: &str, detail: impl Into<String>) {
     job.state = state.into();
     job.detail = detail.into();
+}
+
+/// The lines after the marker. Kept as bytes, so `last_line` can see where the
+/// log was cut.
+fn ssh_reply(out: &[u8]) -> Vec<&[u8]> {
+    let lines = out.split(|byte| *byte == b'\n');
+    lines.skip_while(|line| line.trim_ascii() != SSH_MARKER.as_bytes()).skip(1).collect()
 }
 
 pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
@@ -240,11 +299,11 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
 
     match job.kind.as_str() {
         "ssh" => {
-            let text = String::from_utf8_lossy(out);
-            let lines: Vec<&str> = text.split('\n').skip_while(|line| line.trim() != SSH_MARKER).skip(1).collect();
+            let lines = ssh_reply(out);
+            let text = |index: usize| lines.get(index).map_or("", |line| str::from_utf8(line).unwrap_or("").trim());
+            let number = |index: usize| text(index).parse::<i64>().ok();
+            let process = text(2);
             let host = job.text("host").to_string();
-            let number = |index: usize| lines.get(index).and_then(|line| line.trim().parse::<i64>().ok());
-            let process = lines.get(2).map(|line| line.trim()).unwrap_or("");
             let (Some(remote_now), Some(mtime)) = (number(0), number(1)) else {
                 return set(job, "unknown", format!("Unexpected reply from {host}"));
             };
@@ -259,10 +318,11 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
                 }
                 return set(job, "unknown", format!("Log not found on {host}"));
             }
-            job.detail = last_line(lines[3..].join("\n").as_bytes());
+            job.detail = last_line(&lines[3..].join(&b'\n'));
             // Measure the log's age on the remote clock, then place it on
             // ours, so a skewed remote clock does not look like a stall.
-            let activity = now - (remote_now - mtime);
+            // At least 1: 0 means no activity is known, which is never a stall.
+            let activity = now.saturating_sub(remote_now.saturating_sub(mtime)).max(1);
             if process == "dead" {
                 job.activity = activity;
                 job.state = "ended".into();
@@ -328,14 +388,35 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             if date == 0 {
                 return set(job, "unknown", "Unexpected reply from GitHub");
             }
-            job.detail = message.chars().take(200).collect();
+            job.detail = unescape_tsv(message).trim().chars().take(200).collect();
             mark_activity(job, date, now);
         }
         _ => {}
     }
 }
 
-/// Whether AWS no longer knows the instance: a NotFound error, or a reply
+/// Undoes what jq's @tsv does to a value: \\ for a backslash, and \t, \r and \n.
+fn unescape_tsv(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.clone().next()) {
+            ('\\', Some(next @ ('\\' | 't' | 'r' | 'n'))) => {
+                out.push(match next {
+                    't' => '\t',
+                    'r' => '\r',
+                    'n' => '\n',
+                    _ => '\\',
+                });
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether AWS no longer knows the instance: a `NotFound` error, or a reply
 /// whose query found no reservation and printed null.
 fn instance_gone(code: i32, out: &[u8], err: &[u8]) -> bool {
     String::from_utf8_lossy(err).contains("InvalidInstanceID.NotFound")
@@ -345,7 +426,7 @@ fn instance_gone(code: i32, out: &[u8], err: &[u8]) -> bool {
 fn tail(path: &str, bytes: u64) -> Vec<u8> {
     let mut out = Vec::new();
     if let Ok(mut file) = File::open(path) {
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let size = file.metadata().map_or(0, |m| m.len());
         if size > bytes {
             let _ = file.seek(SeekFrom::Start(size - bytes));
         }
@@ -363,18 +444,6 @@ fn exit_code(path: &str) -> Option<i32> {
     fs::read_to_string(path).ok().and_then(|text| text.trim().parse().ok())
 }
 
-/// Seconds this machine has spent suspended since it booted: the boot-time
-/// clock counts suspend and the monotonic one does not.
-pub fn asleep() -> i64 {
-    let read = |clock| {
-        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: clock_gettime only writes the timespec it is given.
-        unsafe { libc::clock_gettime(clock, &mut time) };
-        time.tv_sec
-    };
-    (read(libc::CLOCK_BOOTTIME) - read(libc::CLOCK_MONOTONIC)).max(0)
-}
-
 /// How long the machine has been suspended since the job's log was last
 /// written. A local job is frozen while the machine sleeps, so that time is
 /// not silence: without this, the first check after resume could call any
@@ -382,31 +451,30 @@ pub fn asleep() -> i64 {
 fn track_suspend(job: &mut Job, activity: i64, now: i64, asleep: i64) {
     let slept = if job.suspend_seen < 0 { 0 } else { (asleep - job.suspend_seen).max(0) };
     job.suspend_seen = asleep;
-    if activity > job.activity {
-        // The log was written some time since the last check, and only the
-        // part of this check's sleep after that write can count.
-        job.suspended = slept.min((now - activity).max(0));
-    } else {
+    if activity == job.activity {
         job.suspended += slept;
+    } else {
+        // The log was written some time since the last check, and only the
+        // part of this check's sleep after that write can count. An earlier
+        // time is a new write too: the clock may have been set back.
+        job.suspended = slept.min((now - activity).max(0));
     }
 }
 
-pub fn evaluate_local(job: &mut Job, now: i64) {
-    check_local(job, now, asleep());
-}
-
-fn check_local(job: &mut Job, now: i64, asleep: i64) {
+pub fn evaluate_local(job: &mut Job, now: i64, asleep: i64) {
     job.checked = now;
     let log = job.text("log").to_string();
     let exit_path = job.text("exit").to_string();
-    job.detail = last_line(&tail(&log, 4096));
 
     let ticks = job.text("ticks").to_string();
     let alive = !ticks.is_empty() && start_ticks(job.number("pid")) == ticks;
     // Read after the liveness test: the wrapper writes the code and then
     // exits, so a code read first could be missing for a job that finished
-    // between the two reads.
-    if let Some(code) = exit_code(&exit_path) {
+    // between the two reads. The log is read last for the same reason: its
+    // last line is only certain once the job is over.
+    let code = exit_code(&exit_path);
+    job.detail = last_line(&tail(&log, 4096));
+    if let Some(code) = code {
         job.activity = mtime(&exit_path).unwrap_or(now);
         if code == 0 {
             job.state = "done".into();
@@ -422,7 +490,8 @@ fn check_local(job: &mut Job, now: i64, asleep: i64) {
     }
 
     if alive {
-        let activity = mtime(&log).unwrap_or(job.created);
+        // At least 1, as for ssh: 0 means no activity is known.
+        let activity = mtime(&log).map_or(job.created, |time| time.max(1));
         track_suspend(job, activity, now, asleep);
         mark_activity(job, activity, now - job.suspended);
         return;
@@ -463,29 +532,57 @@ mod tests {
         let mut job = local(dir.path());
         fs::write(dir.path().join("job.log"), "step 1\nstep 2\n").unwrap();
         fs::write(dir.path().join("job.exit"), "0\n").unwrap();
-        evaluate_local(&mut job, now());
+        evaluate_local(&mut job, now(), 0);
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("done", "step 2"));
 
         fs::write(dir.path().join("job.exit"), "3\n").unwrap();
-        evaluate_local(&mut job, now());
+        evaluate_local(&mut job, now(), 0);
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Exit code 3: step 2"));
+    }
+
+    #[test]
+    fn a_finished_job_shows_its_last_line_even_when_checked_as_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, exit) = (dir.path().join("job.log"), dir.path().join("job.exit"));
+        // The order in which a job ends, over and over, while checks go on.
+        for _ in 0..300 {
+            let _ = fs::remove_file(&exit);
+            fs::write(&log, "step 1\n").unwrap();
+            let ending = std::thread::spawn({
+                let (log, exit) = (log.clone(), exit.clone());
+                move || {
+                    fs::write(log, "step 1\nsaved the model\n").unwrap();
+                    fs::write(exit, "0\n").unwrap();
+                }
+            });
+            let mut job = local(dir.path());
+            // One more check once it is over, so a failure there cannot leave
+            // this waiting for good.
+            let mut over = false;
+            while job.state != "done" && !over {
+                over = ending.is_finished();
+                evaluate_local(&mut job, now(), 0);
+            }
+            ending.join().unwrap();
+            assert_eq!((job.state.as_str(), job.detail.as_str()), ("done", "saved the model"));
+        }
     }
 
     #[test]
     fn local_job_stalls_when_its_log_goes_quiet() {
         let dir = tempfile::tempdir().unwrap();
         let mut job = local(dir.path());
-        let pid = std::process::id() as i64;
+        let pid = i64::from(std::process::id());
         job.spec.insert("pid".into(), json!(pid));
         job.spec.insert("ticks".into(), json!(start_ticks(pid)));
         let log = dir.path().join("job.log");
         fs::write(&log, "epoch 4\n").unwrap();
-        evaluate_local(&mut job, now());
+        evaluate_local(&mut job, now(), 0);
         assert_eq!(job.state, "running");
 
         let old = SystemTime::now() - Duration::from_secs(30 * 60);
         File::options().write(true).open(&log).unwrap().set_modified(old).unwrap();
-        evaluate_local(&mut job, now());
+        evaluate_local(&mut job, now(), 0);
         assert_eq!(job.state, "stalled");
     }
 
@@ -493,7 +590,7 @@ mod tests {
     fn time_spent_suspended_is_not_a_stall() {
         let dir = tempfile::tempdir().unwrap();
         let mut job = local(dir.path());
-        let pid = std::process::id() as i64;
+        let pid = i64::from(std::process::id());
         job.spec.insert("pid".into(), json!(pid));
         job.spec.insert("ticks".into(), json!(start_ticks(pid)));
         let log = dir.path().join("job.log");
@@ -508,22 +605,22 @@ mod tests {
         let at = |minutes: i64| wrote + minutes * minute;
 
         // Checked a minute after the write, then the lid closes for 2 h.
-        check_local(&mut job, at(1), 0);
+        evaluate_local(&mut job, at(1), 0);
         assert_eq!(job.state, "running");
         // Resumed: 2 h 4 min since the write, but only 4 min awake.
-        check_local(&mut job, at(124), 2 * hour);
+        evaluate_local(&mut job, at(124), 2 * hour);
         assert_eq!((job.state.as_str(), job.suspended), ("running", 2 * hour));
         // Still quiet 20 awake minutes after the write: now it is a stall.
-        check_local(&mut job, at(141), 2 * hour);
+        evaluate_local(&mut job, at(141), 2 * hour);
         assert_eq!(job.state, "stalled");
 
         // A write just before the check that follows a sleep: the sleep came
         // before it, so at most the minute since the write is forgiven.
         let wrote = at(400);
         write(wrote, "epoch 5\n");
-        check_local(&mut job, wrote + minute, 5 * hour);
+        evaluate_local(&mut job, wrote + minute, 5 * hour);
         assert_eq!((job.state.as_str(), job.suspended), ("running", minute));
-        check_local(&mut job, wrote + 22 * minute, 5 * hour);
+        evaluate_local(&mut job, wrote + 22 * minute, 5 * hour);
         assert_eq!(job.state, "stalled");
     }
 
@@ -531,19 +628,14 @@ mod tests {
     fn a_job_from_before_suspend_tracking_starts_counting_at_its_first_check() {
         let dir = tempfile::tempdir().unwrap();
         let mut job = local(dir.path());
-        let pid = std::process::id() as i64;
+        let pid = i64::from(std::process::id());
         job.spec.insert("pid".into(), json!(pid));
         job.spec.insert("ticks".into(), json!(start_ticks(pid)));
         fs::write(dir.path().join("job.log"), "x\n").unwrap();
         // Long-suspended machine, job saved by an older deadbeat: the sleep
         // before this check cannot be placed, so none of it is forgiven.
-        check_local(&mut job, now(), 9 * 3600);
+        evaluate_local(&mut job, now(), 9 * 3600);
         assert_eq!((job.suspended, job.suspend_seen), (0, 9 * 3600));
-    }
-
-    #[test]
-    fn the_suspend_clock_reads() {
-        assert!(asleep() >= 0);
     }
 
     #[test]
@@ -552,7 +644,7 @@ mod tests {
         let mut job = local(dir.path());
         job.spec.insert("pid".into(), json!(std::process::id()));
         job.spec.insert("ticks".into(), json!("1"));
-        evaluate_local(&mut job, now());
+        evaluate_local(&mut job, now(), 0);
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Stopped without an exit code"));
     }
 
@@ -561,9 +653,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut job = local(dir.path());
         let mut child = std::process::Command::new("sleep").arg("0.2").spawn().unwrap();
-        let pid = child.id() as i64;
+        let pid = i64::from(child.id());
         let ticks = start_ticks(pid);
-        assert!(!ticks.is_empty());
+        assert_ne!(ticks, "");
         job.spec.insert("pid".into(), json!(pid));
         job.spec.insert("ticks".into(), json!(ticks));
         // Not reaped yet, so it lingers in /proc as a zombie.
@@ -572,7 +664,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
-        evaluate_local(&mut job, now());
+        evaluate_local(&mut job, now(), 0);
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Stopped without an exit code"));
         child.wait().unwrap();
     }
@@ -614,6 +706,35 @@ mod tests {
     }
 
     #[test]
+    fn an_ssh_reply_may_have_carriage_returns_and_a_banner_like_the_marker() {
+        let mut job = ssh();
+        let reply = b"@deadbeats welcome you\r\n@deadbeat\r\n1000\r\n400\r\nalive\r\nstep 9\r\n";
+        evaluate(&mut job, 0, reply, b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str(), job.activity), ("running", "step 9", 4400));
+    }
+
+    #[test]
+    fn ssh_script_reports_when_the_log_was_written_and_when_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = |pid: Value| {
+            let mut job = job("ssh", json!({"host": "box", "log": "~/run.log", "pid": pid}));
+            let output = through_login_shell("sh", &job, dir.path()).unwrap();
+            evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+            (job.state, job.detail, job.activity)
+        };
+        assert_eq!(probe(json!(0)), ("unknown".into(), "Log not found on box".into(), 0));
+        assert_eq!(probe(json!(99_999_999)), ("ended".into(), "Process ended; no log".into(), 0));
+        // Written long ago, though read and renamed today. Blank lines at its
+        // end do not hide the last one with text.
+        let wrote = now() - 100_000;
+        write_at(&dir.path().join("run.log"), "step 9\n\n\n", wrote);
+        let (state, detail, activity) = probe(json!(0));
+        assert_eq!((state.as_str(), detail.as_str()), ("stalled", "step 9"));
+        // The script reads its clock a moment before ours.
+        assert!((wrote..wrote + 60).contains(&activity), "{}", activity - wrote);
+    }
+
+    #[test]
     fn a_dead_process_without_a_log_has_ended() {
         let mut job = ssh();
         evaluate(&mut job, 0, b"@deadbeat\n1000\n-1\ndead\n", b"", 5000);
@@ -626,6 +747,8 @@ mod tests {
         let args = command(&job).unwrap().args;
         let dashes = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[dashes + 1], "-oProxyCommand=evil");
+        // Nobody is there to type a password, and a dead host is given up on.
+        assert_eq!(args[..dashes], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=30"]);
     }
 
     #[test]
@@ -654,6 +777,41 @@ mod tests {
             .unwrap();
         evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "loss 0.4"));
+    }
+
+    /// Runs the script of an ssh job the way sshd does, through the user's
+    /// login shell. None where that shell is not installed.
+    fn through_login_shell(shell: &str, job: &Job, home: &Path) -> Option<std::process::Output> {
+        let script = command(job).unwrap().args.pop().unwrap();
+        let mut command = std::process::Command::new(shell);
+        // This machine's fish configuration is not part of the test.
+        command.args(if shell == "fish" { &["--no-config", "-c"][..] } else { &["-c"] });
+        match command.arg(script).env("HOME", home).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && shell != "sh" => None,
+            output => Some(output.unwrap()),
+        }
+    }
+
+    const LOGIN_SHELLS: [&str; 3] = ["sh", "bash", "fish"];
+
+    #[test]
+    fn ssh_script_runs_in_every_login_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let names =
+            ["run.log", "two  words.log", "it's.log", r"a\'b\\c\", "\"$HOME\" `id`.log", "two\nlines", "-n", "~"];
+        for name in names {
+            fs::write(dir.path().join(name), format!("last of {name:?}\n")).unwrap();
+            for path in [format!("~/{name}"), dir.path().join(name).to_str().unwrap().to_string()] {
+                for shell in LOGIN_SHELLS {
+                    let mut job = job("ssh", json!({"host": "box", "log": path, "pid": std::process::id()}));
+                    let Some(output) = through_login_shell(shell, &job, dir.path()) else { continue };
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    assert!(text.lines().any(|line| line == SSH_MARKER), "{shell} {path:?}: {output:?}");
+                    evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+                    assert_eq!((job.state.as_str(), job.detail), ("running", format!("last of {name:?}")), "{shell}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -719,6 +877,26 @@ mod tests {
         // A reply that is neither an instance nor null is a failed check.
         evaluate(&mut fresh, 0, b"", b"", now());
         assert_eq!((fresh.state.as_str(), fresh.detail.as_str()), ("unknown", "Unexpected reply from AWS"));
+
+        // Last seen running: how it ran is no reason for its end.
+        let mut job = job_with_instance();
+        evaluate(&mut job, 0, running, b"", now());
+        evaluate(&mut job, 0, b"null\n", b"", now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("ended", "Instance no longer exists"));
+        // Ended, with no reason saved.
+        job.detail.clear();
+        evaluate(&mut job, 0, b"null\n", b"", now());
+        assert_eq!(job.detail, "Instance no longer exists");
+        // A mistyped id was never an instance, so nothing has ended.
+        let malformed = b"An error occurred (InvalidInstanceID.Malformed) when calling";
+        evaluate(&mut job, 254, b"", malformed, now());
+        assert_eq!(job.state, "unknown");
+        // Only AWS says null for something that is gone.
+        for kind in ["ssh", "git", "kaggle"] {
+            let mut job = self::job(kind, json!({}));
+            evaluate(&mut job, 0, b"null\n", b"", now());
+            assert_eq!(job.state, "unknown", "{kind}");
+        }
     }
 
     fn job_with_instance() -> Job {
@@ -825,11 +1003,853 @@ mod tests {
     fn last_line_cleans_progress_output() {
         assert_eq!(last_line(b"a\n\x1b[32m 50%\r 100% done\x1b[0m\n\n"), "100% done");
         assert_eq!(last_line(b""), "");
+        // Bars that end with the carriage return, padded to wipe the old text.
+        assert_eq!(last_line(b"step 1\n 10%   \r 20%   \r"), "20%");
     }
 
     #[test]
     fn remote_paths_are_quoted() {
         assert_eq!(remote_path("~/a b'c"), r#""$HOME"/'a b'\''c'"#);
         assert_eq!(remote_path("/var/log/x"), "'/var/log/x'");
+        assert_eq!(remote_path("~"), r#""$HOME""#);
+        // Only the user's own home, and only at the start.
+        assert_eq!(remote_path("~bob/x"), "'~bob/x'");
+        assert_eq!(remote_path("/a/~/x"), "'/a/~/x'");
+    }
+
+    #[test]
+    fn nul_bytes_in_a_log_never_reach_the_detail() {
+        // Truncating a log that a job still writes (> job.log, logrotate's
+        // copytruncate) fills the gap with NULs. An argument cannot hold one,
+        // so notify-send could never be run for such a job.
+        assert_eq!(last_line(b"\0\0\0\0step 5\n"), "step 5");
+        // More of them than the cut keeps must not push the text out.
+        assert_eq!(last_line(&[&[0; 300][..], b"step 5\n"].concat()), "step 5");
+        assert_eq!(last_line(b"step 5\n\0\0\0"), "step 5");
+    }
+
+    #[test]
+    fn every_colour_code_is_dropped_from_a_line() {
+        // True colour and curly underlines separate their numbers with colons.
+        assert_eq!(last_line(b"\x1b[38:2::255:128:0mloss\x1b[0m \x1b[4:3m0.4\x1b[24m"), "loss 0.4");
+        // Private modes, as full-screen programs set them.
+        assert_eq!(last_line(b"\x1b[>4;1m\x1b[?25lsaved\x1b[?25h"), "saved");
+        // What `tput sgr0` prints on most terminals: a charset, then a reset.
+        assert_eq!(last_line(b"\x1b[1mdone\x1b(B\x1b[m\n"), "done");
+        // Any other escape may stay, but takes no text with it.
+        assert!(last_line(b"\x1b7saved\n").ends_with("saved"));
+    }
+
+    #[test]
+    fn login_noise_without_a_newline_does_not_hide_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.log"), "step 9\n").unwrap();
+        let mut job = ssh();
+        // sshd's bash reads .bashrc, and one that sets the terminal's title
+        // or runs `echo -n` leaves the cursor in the middle of a line.
+        let script = format!("printf 'Welcome to box'; {}", command(&job).unwrap().args.last().unwrap());
+        let output = std::process::Command::new("sh").args(["-c", &script]).env("HOME", dir.path()).output().unwrap();
+        evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"));
+    }
+
+    #[test]
+    fn a_branch_name_is_not_cut_at_a_hash() {
+        // gh reads the path as a URL: everything from # on is dropped, so
+        // fix/#12 would ask for the branch fix/, and a % starts an escape.
+        let job = job("git", json!({"repo": "o/r", "branch": "fix/#12-50%-slower"}));
+        assert_eq!(command(&job).unwrap().args[1], "repos/o/r/commits/fix/%2312-50%25-slower");
+    }
+
+    #[test]
+    fn a_commit_subject_keeps_its_backslashes() {
+        let mut job = job("git", json!({"repo": "o/r", "branch": "b"}));
+        // gh's @tsv doubles a backslash and spells out a tab or a CR; a
+        // message with Windows line endings ends its first line with one.
+        evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tMatch \\\\d+ in C:\\\\new\\r\n", b"", now());
+        assert_eq!(job.detail, r"Match \d+ in C:\new");
+        evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tAlign\\tthe table\n", b"", now());
+        assert_eq!(job.detail, "Align\tthe table");
+    }
+
+    #[test]
+    fn every_tsv_escape_is_undone_once() {
+        assert_eq!(unescape_tsv(r"a\\b\tc\rd\ne"), "a\\b\tc\rd\ne");
+        // The first backslash escapes the second, which leaves a plain n.
+        assert_eq!(unescape_tsv(r"\\n"), r"\n");
+        // Not something jq writes: kept as it is.
+        assert_eq!(unescape_tsv(r"\x \"), r"\x \");
+    }
+
+    #[test]
+    fn a_log_dated_1970_is_stalled_not_running_forever() {
+        let mut job = ssh();
+        // Bucket mounts and boards without a clock battery date files from 0.
+        evaluate(&mut job, 0, b"@deadbeat\n1800000000\n0\nalive\nstep 9\n", b"", 1_800_000_000);
+        assert_eq!(job.state, "stalled");
+        // The same, on a host whose clock runs a minute ahead of ours.
+        evaluate(&mut job, 0, b"@deadbeat\n1800000060\n30\nalive\nstep 9\n", b"", 1_800_000_000);
+        assert_eq!(job.state, "stalled");
+    }
+
+    #[test]
+    fn an_absurd_remote_time_does_not_crash_the_check() {
+        let mut job = ssh();
+        // A file's mtime can be set to anything 64 bits hold.
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n9223372036854775807\nalive\n", b"", 5000);
+        assert_eq!(job.state, "running");
+        evaluate(&mut job, 0, b"@deadbeat\n-9223372036854775808\n5\nalive\n", b"", 5000);
+        assert_eq!(job.state, "running");
+    }
+
+    #[test]
+    fn a_write_after_the_clock_steps_back_forgets_the_sleep_before_it() {
+        let (hour, minute) = (3600, 60);
+        let wrote = 1_800_000_000;
+        let mut job = Job { activity: wrote, suspend_seen: 0, ..Job::default() };
+        // Two hours asleep since the write.
+        track_suspend(&mut job, wrote, wrote + 2 * hour + minute, 2 * hour);
+        assert_eq!(job.suspended, 2 * hour);
+        // The clock was three hours fast and is corrected, then the job writes
+        // again: an earlier time than before, but a new write all the same.
+        let wrote = wrote - hour;
+        track_suspend(&mut job, wrote, wrote + minute, 2 * hour);
+        assert_eq!(job.suspended, 0);
+    }
+
+    /// A local job whose process is this test, so it is alive.
+    fn alive(dir: &Path) -> Job {
+        let mut job = local(dir);
+        let pid = i64::from(std::process::id());
+        job.spec.insert("pid".into(), json!(pid));
+        job.spec.insert("ticks".into(), json!(start_ticks(pid)));
+        job
+    }
+
+    fn write_at(path: &Path, text: &str, at: i64) {
+        fs::write(path, text).unwrap();
+        let time = UNIX_EPOCH + Duration::from_secs(at.unsigned_abs());
+        File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn a_stall_begins_one_second_past_the_threshold() {
+        let wrote = parse_iso("2026-11-09T07:14:28Z");
+        let edge = wrote + 20 * 60;
+
+        // The ssh ages are on the remote clock, here an hour behind ours.
+        let mut job = ssh();
+        evaluate(&mut job, 0, format!("@deadbeat\n{edge}\n{wrote}\n-\n").as_bytes(), b"", edge + 3600);
+        assert_eq!(job.state, "running");
+        evaluate(&mut job, 0, format!("@deadbeat\n{}\n{wrote}\n-\n", edge + 1).as_bytes(), b"", edge + 3601);
+        assert_eq!(job.state, "stalled");
+
+        let mut job = self::job("git", json!({"repo": "o/r", "branch": "b"}));
+        evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tx\n", b"", edge);
+        assert_eq!(job.state, "running");
+        evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tx\n", b"", edge + 1);
+        assert_eq!(job.state, "stalled");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = alive(dir.path());
+        write_at(&dir.path().join("job.log"), "x\n", wrote);
+        evaluate_local(&mut job, edge, 0);
+        assert_eq!(job.state, "running");
+        evaluate_local(&mut job, edge + 1, 0);
+        assert_eq!(job.state, "stalled");
+    }
+
+    #[test]
+    fn a_failed_check_keeps_the_last_known_activity() {
+        for kind in ["ssh", "ec2", "git", "kaggle", "later"] {
+            let mut job = Job { activity: 42, state: "running".into(), ..job(kind, json!({})) };
+            evaluate(&mut job, 124, b"", b"Timed out after 60 seconds", 5000);
+            assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "Timed out after 60 seconds"), "{kind}");
+            assert_eq!((job.activity, job.checked), (42, 5000), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_check_with_a_negative_code_has_failed() {
+        let mut job = ssh();
+        evaluate(&mut job, -1, b"@deadbeat\n1000\n990\nalive\n", b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "Exited with code -1"));
+    }
+
+    #[test]
+    fn a_kind_from_a_newer_version_is_left_as_it_was() {
+        let mut job = Job { state: "running".into(), detail: "x".into(), activity: 42, ..job("later", json!({})) };
+        assert!(command(&job).is_none());
+        evaluate(&mut job, 0, b"anything", b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str(), job.activity), ("running", "x", 42));
+    }
+
+    #[test]
+    fn an_ssh_reply_cut_short_is_unknown() {
+        // A connection that drops while the script runs, at each line.
+        let whole = "@deadbeat\n1000\n400\nalive";
+        for reply in ["", &whole[..9], &whole[..10], &whole[..15], &whole[..19], &whole[..22]] {
+            let mut job = Job { activity: 42, ..ssh() };
+            evaluate(&mut job, 0, reply.as_bytes(), b"", 5000);
+            assert_eq!(job.state, "unknown", "{reply:?}");
+            assert_eq!(job.detail, "Unexpected reply from box");
+            assert_eq!(job.activity, 42);
+        }
+    }
+
+    #[test]
+    fn an_ssh_log_can_be_empty_missing_or_not_text() {
+        let mut job = ssh();
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n990\n-\n", b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str(), job.activity), ("running", "", 4990));
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n990\ndead\n", b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str(), job.activity), ("ended", "Process ended", 4990));
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n-1\nalive\n", b"", 6000);
+        assert_eq!((job.state.as_str(), job.detail.as_str(), job.activity), ("unknown", "Log not found on box", 4990));
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n990\n-\nstep \xff 9\n", b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step \u{fffd} 9"));
+        // A log line that looks like the marker is only a log line.
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n990\n-\n@deadbeat\n7\n8\n", b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str(), job.activity), ("running", "8", 4990));
+    }
+
+    #[test]
+    fn a_remote_log_written_after_the_clock_was_read_is_fresh() {
+        let mut job = ssh();
+        evaluate(&mut job, 0, b"@deadbeat\n1000\n1002\nalive\nx\n", b"", 5000);
+        assert_eq!((job.state.as_str(), job.activity), ("running", 5002));
+    }
+
+    #[test]
+    fn ec2_replies_beyond_the_usual() {
+        let mut job = job_with_instance();
+        let pending = br#"{"state":"pending","launch":"2026-11-09T02:00:00+00:00","lifecycle":null,"reason":""}"#;
+        evaluate(&mut job, 0, pending, b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "Running"));
+        assert_eq!(job.activity, parse_iso("2026-11-09T02:00:00Z"));
+        // An instance that runs for weeks is quiet, not stalled.
+        evaluate(&mut job, 0, br#"{"state":"running","launch":"2020-01-01T00:00:00+00:00"}"#, b"", now());
+        assert_eq!(job.state, "running");
+        evaluate(&mut job, 0, br#"{"state":"stopped","reason":null}"#, b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("ended", "stopped"));
+        for reply in ["[]", "7", "\"running\"", "{}", r#"{"state":null}"#, r#"{"state":16}"#, r#"{"state":"runn"#] {
+            evaluate(&mut job, 0, reply.as_bytes(), b"", 5000);
+            assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "Unexpected reply from AWS"), "{reply}");
+        }
+        // null from a command that failed is not AWS saying the instance is gone.
+        evaluate(&mut job, 255, b"null\n", b"Connection was closed\n", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "Connection was closed"));
+    }
+
+    #[test]
+    fn git_replies_beyond_the_usual() {
+        let mut job = Job { activity: 42, ..job("git", json!({"repo": "o/r", "branch": "b"})) };
+        for reply in [&b""[..], b"\n", b"soon\tx\n", b"\xff\xfe\n", b"\tno date\n"] {
+            evaluate(&mut job, 0, reply, b"", now());
+            assert_eq!(job.state, "unknown", "{reply:?}");
+            assert_eq!(job.detail, "Unexpected reply from GitHub");
+            assert_eq!(job.activity, 42);
+        }
+        // An empty commit message leaves only the date.
+        evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\t\n", b"", parse_iso("2026-11-09T07:15:00Z"));
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", ""));
+        // A committer's clock may run ahead of ours.
+        evaluate(&mut job, 0, b"2026-11-09T07:14:28Z\tx\n", b"", parse_iso("2026-11-09T07:00:00Z"));
+        assert_eq!(job.state, "running");
+        evaluate(&mut job, 1, b"", b"gh: Not Found (HTTP 404)\n", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "gh: Not Found (HTTP 404)"));
+    }
+
+    #[test]
+    fn long_text_is_cut_by_characters_not_bytes() {
+        let long = "é".repeat(201);
+        let cut = "é".repeat(200);
+        assert_eq!(last_line(long.as_bytes()), cut);
+        assert_eq!(last_line(cut.as_bytes()), cut);
+
+        let mut job = job("git", json!({"repo": "o/r", "branch": "b"}));
+        evaluate(&mut job, 0, format!("2026-11-09T07:14:28Z\t{long}\n").as_bytes(), b"", now());
+        assert_eq!(job.detail, cut);
+
+        let mut job = self::job("kaggle", json!({"kernel": "me/k", "cli": "kaggle"}));
+        let reply = format!("me/k has status \"error\"\nFailure message: \"{long}\"\n");
+        evaluate(&mut job, 0, reply.as_bytes(), b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", cut.as_str()));
+    }
+
+    #[test]
+    fn rarer_kaggle_statuses() {
+        let mut job = job("kaggle", json!({"kernel": "me/k", "cli": "kaggle"}));
+        for (status, state, detail) in [
+            ("KernelWorkerStatus.NEW_SCRIPT", "running", "Queued"),
+            ("queued", "running", "Queued"),
+            ("KernelWorkerStatus.CANCEL_REQUESTED", "failed", "Cancelled"),
+            ("KernelWorkerStatus.ERROR", "failed", "Error"),
+            ("KernelWorkerStatus.PAUSED", "unknown", "Unexpected Kaggle status KernelWorkerStatus.PAUSED"),
+            ("", "unknown", "Unexpected Kaggle status "),
+        ] {
+            evaluate(&mut job, 0, format!("me/k has status \"{status}\"\n").as_bytes(), b"", 5000);
+            assert_eq!((job.state.as_str(), job.detail.as_str()), (state, detail), "{status}");
+        }
+        // A status nobody knows is not a sign of life.
+        let mut paused = Job { activity: 42, state: "running".into(), ..self::job("kaggle", json!({})) };
+        evaluate(&mut paused, 0, b"me/k has status \"paused\"\n", b"", 5000);
+        assert_eq!((paused.state.as_str(), paused.activity), ("unknown", 42));
+        // An upgrade notice may come first, and the message may be empty.
+        let reply = b"Warning: a newer version is out\nme/k has status \"error\"\nFailure message: \"\"\n";
+        evaluate(&mut job, 0, reply, b"", 5000);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Error"));
+    }
+
+    #[test]
+    fn a_kernel_that_runs_again_finishes_again() {
+        let mut job = job("kaggle", json!({"kernel": "me/k", "cli": "kaggle"}));
+        evaluate(&mut job, 0, b"me/k has status \"complete\"\n", b"", 6000);
+        evaluate(&mut job, 0, b"me/k has status \"running\"\n", b"", 7000);
+        assert_eq!((job.state.as_str(), job.activity), ("running", 6000));
+        evaluate(&mut job, 0, b"me/k has status \"complete\"\n", b"", 8000);
+        assert_eq!((job.state.as_str(), job.activity), ("done", 8000));
+    }
+
+    #[test]
+    fn kaggle_errors_come_from_whichever_stream_has_them() {
+        let refused = "Kaggle refused the credentials; run kaggle auth login";
+        assert_eq!(kaggle_error(b"", b"401 Client Error: Unauthorized for url: https://", 1), refused);
+        assert_eq!(kaggle_error(b"", b"401 Client Error: for url: https://", 1), refused);
+        assert_eq!(kaggle_error(b"Unauthorized: you must download an API key\n", b"", 1), refused);
+        assert_eq!(kaggle_error(b"noise\nNo kernel\n", b"", 1), "No kernel");
+        assert_eq!(kaggle_error(b"noise\n", b"Connection reset\n", 1), "Connection reset");
+        assert_eq!(kaggle_error(b"", b"", 3), "Exited with code 3");
+    }
+
+    #[test]
+    fn error_text_says_what_it_can() {
+        for aws in [true, false] {
+            assert_eq!(error_text(b"", 7, aws), "Exited with code 7");
+            assert_eq!(error_text(b" \n\r\n", 7, aws), "Exited with code 7");
+            assert_eq!(error_text(b"first\nlast\n\n", 7, aws), "last");
+            assert_eq!(error_text(b"\xff\n", 7, aws), "\u{fffd}");
+        }
+        let session = "AWS session ended; run aws login";
+        assert_eq!(error_text(b"(ExpiredToken) when calling the DescribeInstances operation", 254, true), session);
+        assert_eq!(error_text(b"Token has EXPIRED and refresh failed", 255, true), session);
+        assert_eq!(error_text(b"Refresh failed. Please run aws login.", 255, true), session);
+        assert_eq!(error_text(b"Unable to locate credentials", 253, false), "Unable to locate credentials");
+    }
+
+    #[test]
+    fn aws_is_asked_about_one_instance_in_its_region() {
+        let mut job = job_with_instance();
+        let without = command(&job).unwrap();
+        assert_eq!(without.program, "aws");
+        assert_eq!(without.args[..4], ["ec2", "describe-instances", "--instance-ids", "i-0123456789abcdef0"]);
+        let query = "Reservations[0].Instances[0].\
+                     {state:State.Name,launch:LaunchTime,lifecycle:InstanceLifecycle,reason:StateTransitionReason}";
+        assert_eq!(without.args[4..], ["--output", "json", "--query", query]);
+        job.spec.insert("region".into(), json!("ap-south-1"));
+        let with = command(&job).unwrap().args;
+        assert_eq!(with[..without.args.len()], without.args);
+        assert_eq!(with[without.args.len()..], ["--region", "ap-south-1"]);
+    }
+
+    #[test]
+    fn a_local_job_needs_no_command() {
+        assert!(command(&job("local", json!({"command": "true"}))).is_none());
+    }
+
+    #[test]
+    fn gh_is_asked_for_the_branch_as_named() {
+        let job = job("git", json!({"repo": "o/r", "branch": "feature/näme"}));
+        let command = command(&job).unwrap();
+        assert_eq!(command.program, "gh");
+        assert_eq!(command.args[..2], ["api", "repos/o/r/commits/feature/näme"]);
+        // When it was committed (a rebase keeps the author's date), and its subject.
+        let filter = r#"[.commit.committer.date, (.commit.message|split("\n")[0])]|@tsv"#;
+        assert_eq!(command.args[2..], ["--jq", filter]);
+    }
+
+    #[test]
+    fn the_ssh_script_reports_a_process_only_when_given_one() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.log"), "step 9\n").unwrap();
+        // The line about the process, from the script run in a real shell.
+        let process = |pid: Value| {
+            let job = job("ssh", json!({"host": "box", "log": "~/run.log", "pid": pid}));
+            let script = command(&job).unwrap().args.pop().unwrap();
+            let mut sh = std::process::Command::new("sh");
+            let output = sh.args(["-c", &script]).env("HOME", dir.path()).output().unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            text.lines().skip_while(|line| *line != SSH_MARKER).nth(3).unwrap().to_string()
+        };
+        assert_eq!(process(Value::Null), "-");
+        assert_eq!(process(json!(0)), "-");
+        // kill -0 -1 would ask about every process there is.
+        assert_eq!(process(json!(-1)), "-");
+        assert_eq!(process(json!(std::process::id())), "alive");
+        // The job itself, in a container.
+        assert_eq!(process(json!(1)), "alive");
+        // Above the kernel's largest pid.
+        assert_eq!(process(json!(99_999_999)), "dead");
+    }
+
+    #[test]
+    fn a_remote_process_waiting_to_be_reaped_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.log"), "saved\n").unwrap();
+        // Not waited for, so once it exits it stays a zombie.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap().contains(") Z ") {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut job = job("ssh", json!({"host": "box", "log": "~/run.log", "pid": child.id()}));
+        let output = through_login_shell("sh", &job, dir.path()).unwrap();
+        child.wait().unwrap();
+        evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("ended", "saved"));
+    }
+
+    #[test]
+    fn only_a_process_known_to_be_a_zombie_counts_as_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.log"), "step 9\n").unwrap();
+        let own = std::process::id();
+        // A stand-in for /proc: the state of the process, then of its threads.
+        let process = |pid: u32, status: Option<&str>, threads: &[&str]| {
+            let proc = tempfile::tempdir().unwrap();
+            let of = proc.path().join(pid.to_string());
+            if let Some(state) = status {
+                fs::create_dir(&of).unwrap();
+                fs::write(of.join("status"), format!("Name:\tState: Z\nUmask:\t0022\nState:\t{state}\n")).unwrap();
+            }
+            for (i, state) in threads.iter().enumerate() {
+                let task = of.join(format!("task/{i}"));
+                fs::create_dir_all(&task).unwrap();
+                fs::write(task.join("status"), format!("Name:\tx\nState:\t{state}\n")).unwrap();
+            }
+            let job = job("ssh", json!({"host": "box", "log": "~/run.log", "pid": pid}));
+            let script = command(&job).unwrap().args.pop().unwrap();
+            let script = script.replace("/proc/", &format!("{}/", proc.path().display()));
+            let mut sh = std::process::Command::new("sh");
+            let output = sh.args(["-c", &script]).env("HOME", dir.path()).output().unwrap();
+            String::from_utf8(output.stdout).unwrap().lines().nth(4).unwrap().to_string()
+        };
+        for state in ["R (running)", "S (sleeping)", "D (disk sleep)", "T (stopped)", "t (tracing stop)", "I (idle)"] {
+            assert_eq!(process(own, Some(state), &[state]), "alive", "{state}");
+        }
+        assert_eq!(process(own, Some("Z (zombie)"), &["Z (zombie)"]), "dead");
+        assert_eq!(process(own, Some("X (dead)"), &["X (dead)"]), "dead");
+        // The first thread has exited, and the others work on.
+        assert_eq!(process(own, Some("Z (zombie)"), &["Z (zombie)", "S (sleeping)"]), "alive");
+        // No /proc, as on macOS: only the signal tells.
+        assert_eq!(process(own, None, &[]), "alive");
+        assert_eq!(process(99_999_999, None, &[]), "dead");
+        // Another user's process, which cannot be signalled, and whose files
+        // /proc may hide (hidepid=1).
+        assert_eq!(process(99_999_999, Some("S (sleeping)"), &["S (sleeping)"]), "alive");
+        assert_eq!(process(99_999_999, Some("Z (zombie)"), &["Z (zombie)"]), "dead");
+        assert_eq!(process(99_999_999, Some(""), &[]), "alive");
+    }
+
+    #[test]
+    fn a_remote_progress_bar_is_not_sent_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = |log: &str| {
+            fs::write(dir.path().join("run.log"), log).unwrap();
+            let mut job = ssh();
+            let output = through_login_shell("sh", &job, dir.path()).unwrap();
+            evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+            assert_eq!(job.state, "running");
+            (output.stdout.len(), job.detail)
+        };
+        // One line of 1 MB, as tqdm writes it.
+        let bar = "\r12345/50000 |███ |".repeat(50_000) + "\r49999/50000 |███ |";
+        let (sent, detail) = probe(&bar);
+        assert_eq!(detail, "49999/50000 |███ |");
+        assert!(sent < 20_000, "{sent} bytes");
+        // An ordinary log still costs its last three lines, and a line that
+        // is only fairly long still shows from its start.
+        let (sent, detail) = probe(&"step 8\n".repeat(5000));
+        assert_eq!(detail, "step 8");
+        assert!(sent < 100, "{sent} bytes");
+        let (_, detail) = probe(&format!("step 8\nmetrics {}\n", "0.25 ".repeat(3000)));
+        assert!(detail.starts_with("metrics 0.25"), "{detail}");
+    }
+
+    #[test]
+    fn a_line_cut_inside_a_character_starts_at_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // One line longer than any check reads, moved a byte at a time so the
+        // cut lands on each byte of a character.
+        for before in 0..4 {
+            let line = format!("{}{}\n", "x".repeat(before), "😀".repeat(10_000));
+            for name in ["run.log", "job.log"] {
+                fs::write(dir.path().join(name), &line).unwrap();
+            }
+            let mut remote = ssh();
+            let output = through_login_shell("sh", &remote, dir.path()).unwrap();
+            evaluate(&mut remote, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+            assert_eq!(remote.detail, "😀".repeat(200), "remote, {before}");
+
+            let mut local = alive(dir.path());
+            evaluate_local(&mut local, now(), 0);
+            assert_eq!(local.detail, "😀".repeat(200), "local, {before}");
+        }
+        // The first and last bytes that only continue a character, and no more
+        // of them than one character can leave.
+        assert_eq!(last_line(b"\x80\xbfx"), "x");
+        assert_eq!(last_line(b"\x80\x80\x80\x80x"), "\u{fffd}x");
+    }
+
+    #[test]
+    fn start_ticks_of_no_process_are_empty() {
+        for pid in [0, -1, i64::MIN, 99_999_999, i64::MAX] {
+            assert_eq!(start_ticks(pid), "", "{pid}");
+        }
+    }
+
+    #[test]
+    fn a_process_cannot_fake_its_state_with_its_name() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        // The kernel names a process after the path it was started by.
+        let path = dir.path().join("x) Z 1 2 (y");
+        std::os::unix::fs::symlink("/bin/sh", &path).unwrap();
+        let mut child = std::process::Command::new(&path)
+            .arg0("sh")
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i64::from(child.id());
+        // spawn can return a moment before the kernel sets the new name.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().contains("(x) Z 1 2 (y)") {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ticks = start_ticks(pid);
+        // Waiting closes its stdin, which ends it.
+        child.wait().unwrap();
+        assert!(ticks.parse::<u64>().is_ok_and(|ticks| ticks > 0), "{ticks:?}");
+        assert_eq!(start_ticks(pid), "");
+    }
+
+    #[test]
+    fn tail_reads_no_more_than_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.log");
+        let path = path.to_str().unwrap();
+        assert_eq!(tail(path, 4), b"");
+        fs::write(path, "abcd").unwrap();
+        assert_eq!(tail(path, 5), b"abcd");
+        assert_eq!(tail(path, 4), b"abcd");
+        assert_eq!(tail(path, 3), b"bcd");
+        assert_eq!(tail(dir.path().to_str().unwrap(), 4), b"");
+    }
+
+    #[test]
+    fn mtime_needs_a_file_from_after_1970() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x");
+        assert_eq!(mtime(&path), None);
+        write_at(&path, "", 1_800_000_000);
+        assert_eq!(mtime(&path), Some(1_800_000_000));
+        let before = UNIX_EPOCH - Duration::from_secs(5);
+        File::options().write(true).open(&path).unwrap().set_modified(before).unwrap();
+        assert_eq!(mtime(&path), None);
+    }
+
+    #[test]
+    fn an_exit_file_counts_once_it_holds_a_whole_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.exit");
+        let path = path.to_str().unwrap();
+        assert_eq!(exit_code(path), None);
+        for (text, code) in [
+            (&b""[..], None),
+            (b"\n", None),
+            (b"x\n", None),
+            (b"1 2\n", None),
+            (b"\xff\n", None),
+            (b"99999999999\n", None),
+            (b"0\n", Some(0)),
+            (b" 137 \n", Some(137)),
+        ] {
+            fs::write(path, text).unwrap();
+            assert_eq!(exit_code(path), code, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_exit_file_is_not_an_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("job.log"), "step 9\n").unwrap();
+        fs::write(dir.path().join("job.exit"), "").unwrap();
+        // Created by the wrapper, but not written yet.
+        let mut job = alive(dir.path());
+        evaluate_local(&mut job, now(), 0);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"));
+        // The wrapper is gone, and the disk was too full for the code.
+        let mut job = local(dir.path());
+        evaluate_local(&mut job, now(), 0);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Stopped without an exit code"));
+    }
+
+    #[test]
+    fn a_finished_local_job_dates_from_its_exit_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = local(dir.path());
+        write_at(&dir.path().join("job.exit"), "3\n", 1_800_000_000);
+        // No log: nothing to add to the code.
+        evaluate_local(&mut job, 1_800_009_000, 0);
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("failed", "Exit code 3"));
+        assert_eq!((job.activity, job.checked), (1_800_000_000, 1_800_009_000));
+    }
+
+    #[test]
+    fn a_live_job_without_a_log_is_as_old_as_the_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = Job { created: 1_800_000_000, ..alive(dir.path()) };
+        evaluate_local(&mut job, 1_800_000_060, 0);
+        assert_eq!((job.state.as_str(), job.activity), ("running", 1_800_000_000));
+        evaluate_local(&mut job, 1_800_001_201, 0);
+        assert_eq!(job.state, "stalled");
+    }
+
+    #[test]
+    fn a_local_log_dated_1970_is_stalled_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = alive(dir.path());
+        write_at(&dir.path().join("job.log"), "x\n", 0);
+        evaluate_local(&mut job, 1_800_000_000, 0);
+        assert_eq!(job.state, "stalled");
+        // Nothing at all known about when it last did something.
+        let mut job = Job { created: 0, ..alive(dir.path()) };
+        fs::remove_file(dir.path().join("job.log")).unwrap();
+        evaluate_local(&mut job, 1_800_000_000, 0);
+        assert_eq!(job.state, "running");
+    }
+
+    #[test]
+    fn clocks_that_run_backwards_do_not_stall_a_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = alive(dir.path());
+        write_at(&dir.path().join("job.log"), "x\n", 1_800_000_000);
+        evaluate_local(&mut job, 1_800_000_060, 500);
+        // The wall clock is set back a day, and the suspend clock restarts.
+        evaluate_local(&mut job, 1_799_913_600, 0);
+        assert_eq!((job.state.as_str(), job.suspended, job.suspend_seen), ("running", 0, 0));
+        // Sleep after that counts from the new reading.
+        evaluate_local(&mut job, 1_800_002_000, 900);
+        assert_eq!((job.state.as_str(), job.suspended), ("running", 900));
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        const STATES: [&str; 6] = ["running", "stalled", "done", "failed", "ended", "unknown"];
+
+        /// No regression files, and fewer cases for tests that start a shell.
+        fn cases(cases: u32) -> ProptestConfig {
+            ProptestConfig { cases, failure_persistence: None, ..ProptestConfig::default() }
+        }
+
+        /// Output that is sometimes noise, and often the pieces of a real
+        /// reply in an order no tool would send.
+        fn output() -> impl Strategy<Value = Vec<u8>> {
+            let piece = prop_oneof![
+                Just(b"@deadbeat\n".to_vec()),
+                any::<i64>().prop_map(|n| format!("{n}\n").into_bytes()),
+                prop::sample::select(vec!["alive\n", "dead\n", "-\n", "\t", "\\", "\r", "\0", "\x1b[", "null", "\""])
+                    .prop_map(|s| s.as_bytes().to_vec()),
+                Just(b"2026-11-09T07:14:28Z\t".to_vec()),
+                Just(br#"{"state":"running","launch":"9999-12-31T23:59:59Z"}"#.to_vec()),
+                Just(b"me/k has status \"KernelWorkerStatus.ERROR\"\nFailure message: ".to_vec()),
+                prop::collection::vec(any::<u8>(), 0..20),
+            ];
+            prop::collection::vec(piece, 0..8).prop_map(|pieces| pieces.concat())
+        }
+
+        /// Text for a shell, rich in what a shell treats specially. No NUL,
+        /// which no argument can hold.
+        fn shell_text() -> impl Strategy<Value = String> {
+            let special = ["'", "\"", "\\", "$HOME", "`id`", "\n", " ", "~/", "~", "*", "-", "!", ";"];
+            let special = prop::sample::select(special.to_vec());
+            prop::collection::vec(prop_oneof![special.prop_map(String::from), "[^\0]{0,4}"], 0..8)
+                .prop_map(|pieces| pieces.concat())
+        }
+
+        /// What a real sh makes of a quoted word.
+        fn through_sh(word: &str) -> String {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("printf %s {word}")])
+                .env("HOME", "/home/o'brien $x")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        proptest! {
+            #![proptest_config(cases(512))]
+
+            #[test]
+            fn any_reply_leaves_a_documented_state(
+                kind in prop::sample::select(vec!["ssh", "ec2", "git", "kaggle", "local", "later", ""]),
+                before in prop::sample::select(STATES.to_vec()),
+                code in prop_oneof![Just(0), any::<i32>()],
+                (out, err) in (output(), output()),
+                now in any::<i64>(),
+                stall_minutes in any::<i64>(),
+            ) {
+                let mut job = Job { state: before.into(), stall_minutes, ..job(kind, json!({})) };
+                evaluate(&mut job, code, &out, &err, now);
+                prop_assert!(STATES.contains(&job.state.as_str()), "{}", job.state);
+                prop_assert_eq!(job.checked, now);
+                // A log can hold NULs, and notify-send cannot be given one.
+                prop_assert!(kind != "ssh" || !job.detail.contains('\0'), "{:?}", job.detail);
+            }
+
+            #[test]
+            fn an_ssh_reply_gives_the_state_its_ages_imply(
+                now in 1_700_000_000..2_000_000_000_i64,
+                skew in -100_000..100_000_i64,
+                age in prop_oneof![-5..10_000_i64, 0..1_600_000_000_i64],
+                stall_minutes in 1..200_i64,
+                process in prop::sample::select(vec!["alive", "dead", "-"]),
+                banner in "[a-z \n]{0,30}",
+            ) {
+                let mut job = Job { stall_minutes, ..ssh() };
+                let remote = now + skew;
+                let reply = format!("{banner}\n@deadbeat\n{remote}\n{}\n{process}\nstep 9\n", remote - age);
+                evaluate(&mut job, 0, reply.as_bytes(), b"", now);
+                let expected = match process {
+                    "dead" => "ended",
+                    _ if age > stall_minutes * 60 => "stalled",
+                    _ => "running",
+                };
+                prop_assert_eq!((job.state.as_str(), job.detail.as_str()), (expected, "step 9"));
+                prop_assert_eq!(job.activity, now - age);
+            }
+
+            #[test]
+            fn a_line_is_short_and_on_one_line(text in prop::collection::vec(any::<u8>(), 0..2000)) {
+                let line = last_line(&text);
+                prop_assert!(line.chars().count() <= 200);
+                prop_assert!(!line.contains(['\n', '\r', '\0']), "{:?}", line);
+            }
+
+            #[test]
+            fn a_line_keeps_its_text_and_loses_its_colours(
+                pieces in prop::collection::vec(("[a-zé\\[;0-9]{1,6}", "\x1b\\[[0-?]{0,8}[ -/]{0,2}[@-~]"), 1..20),
+                before in "[a-z\n\r]{0,20}",
+            ) {
+                let coloured: String = pieces.iter().flat_map(|(text, code)| [code.as_str(), text.as_str()]).collect();
+                let plain: String = pieces.iter().flat_map(|(text, _)| text.chars()).take(200).collect();
+                prop_assert_eq!(last_line(format!("{before}\r{coloured}\x1b[0m\n\n").as_bytes()), plain);
+            }
+
+            #[test]
+            fn a_commit_subject_survives_tsv(subject in "([a-zé \\\\tnr]|\t){0,40}") {
+                let mut job = job("git", json!({"repo": "o/r", "branch": "b"}));
+                let escaped = subject.replace('\\', r"\\").replace('\t', r"\t");
+                evaluate(&mut job, 0, format!("2026-11-09T07:14:28Z\t{escaped}\n").as_bytes(), b"", now());
+                prop_assert_eq!(job.detail, subject.trim());
+            }
+
+            #[test]
+            fn suspended_time_fits_between_the_write_and_now(
+                // For each check: seconds awake and asleep since the last one,
+                // and how long before it the log was written, if it was.
+                checks in prop::collection::vec((1..2000_i64, 0..20_000_i64, prop::option::of(0..3000_i64)), 1..20),
+                slept_before in 0..100_000_i64,
+            ) {
+                let started = 1_800_000_000;
+                let (mut now, mut asleep, mut wrote) = (started, slept_before, started);
+                let mut job = Job { activity: started, suspend_seen: slept_before, ..Job::default() };
+                let mut slept_since_seen_write = 0;
+                for (awake, slept, written) in checks {
+                    let previous = now;
+                    now += awake + slept;
+                    asleep += slept;
+                    slept_since_seen_write += slept;
+                    if let Some(ago) = written {
+                        wrote = (now - ago).max(previous + 1);
+                        slept_since_seen_write = slept;
+                    }
+                    track_suspend(&mut job, wrote, now, asleep);
+                    job.activity = wrote; // as mark_activity does
+                    prop_assert!(job.suspended >= 0);
+                    prop_assert!(job.suspended <= now - wrote, "{} of {}", job.suspended, now - wrote);
+                    // Nor more than the machine slept, and all of it if the
+                    // log has been quiet throughout.
+                    prop_assert!(job.suspended <= slept_since_seen_write);
+                    if written.is_none() && wrote == started {
+                        prop_assert_eq!(job.suspended, asleep - slept_before);
+                    }
+                }
+            }
+
+            #[test]
+            fn suspended_time_is_never_negative_whatever_the_clocks_do(
+                checks in prop::collection::vec((0..4_000_000_000_i64, 0..4_000_000_000_i64, 0..1_000_000_i64), 1..10),
+            ) {
+                let mut job = Job::default();
+                for (wrote, now, asleep) in checks {
+                    track_suspend(&mut job, wrote, now, asleep);
+                    job.activity = wrote;
+                    prop_assert!(job.suspended >= 0);
+                    prop_assert_eq!(job.suspend_seen, asleep);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(cases(64))]
+
+            #[test]
+            fn a_quoted_word_survives_a_shell(text in shell_text()) {
+                prop_assert_eq!(through_sh(&shell_quote(&text)), text);
+            }
+
+            #[test]
+            fn a_remote_path_changes_only_its_home(text in shell_text()) {
+                let home = "/home/o'brien $x";
+                let expected = match text.strip_prefix('~') {
+                    Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+                    _ => text.clone(),
+                };
+                prop_assert_eq!(through_sh(&remote_path(&text)), expected);
+            }
+
+            #[test]
+            fn a_log_with_any_name_is_found_through_any_login_shell(text in shell_text(), in_home in any::<bool>()) {
+                let name = format!("x{}", text.replace('/', "|"));
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join(&name), "step 9\n").unwrap();
+                let path = if in_home { format!("~/{name}") } else { dir.path().join(&name).to_str().unwrap().into() };
+                for shell in LOGIN_SHELLS {
+                    let mut job = job("ssh", json!({"host": "box", "log": path}));
+                    let Some(output) = through_login_shell(shell, &job, dir.path()) else { continue };
+                    evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+                    prop_assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"), "{}", shell);
+                }
+            }
+
+            #[test]
+            fn tail_is_the_end_of_the_file(
+                content in prop::collection::vec(any::<u8>(), 0..200),
+                bytes in 0..250_usize,
+            ) {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("x");
+                fs::write(&path, &content).unwrap();
+                let expected = &content[content.len().saturating_sub(bytes)..];
+                prop_assert_eq!(tail(path.to_str().unwrap(), bytes as u64), expected);
+            }
+        }
     }
 }
