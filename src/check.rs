@@ -661,6 +661,13 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_could_not_find_another_says_which() {
+        // The kaggle CLI may be a wrapper script, and a host may have no sh.
+        assert_eq!(sh("echo 'sh: python9: not found' >&2; exit 127"), (127, String::new(), "sh: python9: not found\n".into()));
+        assert_eq!(sh("exit 127").2, "");
+    }
+
+    #[test]
     fn a_program_can_neither_prompt_nor_page() {
         let (code, out, _) = sh("cat; echo \"[$GH_PROMPT_DISABLED][${AWS_PAGER-unset}][$DBUS_SESSION_BUS_ADDRESS]\"");
         assert_eq!((code, out.as_str()), (0, "[1][][unix:path=/nonexistent]\n"));
