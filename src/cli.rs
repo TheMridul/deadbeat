@@ -69,6 +69,19 @@ impl Options {
         }
     }
 
+    /// Fails on an option that `command` would ignore, and on a command after
+    /// -- for any but run.
+    fn takes(&self, command: &str, options: &[&str]) -> Result<(), String> {
+        let given = |option: &&str| self.values.contains_key(&option[2..]);
+        if let Some(option) = VALUED.into_iter().filter(given).find(|option| !options.contains(option)) {
+            return Err(format!("{option} does not apply to {command}; see deadbeat help"));
+        }
+        if command != "run" && !self.command.is_empty() {
+            return Err("only run takes a command after --".into());
+        }
+        Ok(())
+    }
+
     /// Fails on a word after the first `count`: one the command would ignore
     /// is most often a value without its quotes, or a second ID.
     fn at_most(&self, count: usize) -> Result<(), String> {
@@ -234,6 +247,7 @@ fn add(o: &Options) -> Result<(), String> {
     let mut job = Job { kind: o.positional.get(1).cloned().unwrap_or_default(), ..Job::default() };
     match job.kind.as_str() {
         "ssh" => {
+            o.takes("add ssh", &["--name", "--host", "--log", "--pid", "--stall"])?;
             if o.value("host").is_empty() || o.value("log").is_empty() {
                 return Err("add ssh needs --host and --log".into());
             }
@@ -244,6 +258,7 @@ fn add(o: &Options) -> Result<(), String> {
             }
         }
         "ec2" => {
+            o.takes("add ec2", &["--name", "--instance", "--region"])?;
             if o.value("instance").is_empty() {
                 return Err("add ec2 needs --instance".into());
             }
@@ -253,6 +268,7 @@ fn add(o: &Options) -> Result<(), String> {
             }
         }
         "git" => {
+            o.takes("add git", &["--name", "--repo", "--branch", "--stall"])?;
             if !owner_and_name(o.value("repo")) {
                 return Err("add git needs --repo OWNER/REPO".into());
             }
@@ -261,6 +277,7 @@ fn add(o: &Options) -> Result<(), String> {
             job.stall_minutes = 180;
         }
         "kaggle" => {
+            o.takes("add kaggle", &["--name", "--kernel", "--output", "--kaggle"])?;
             let kernel = o.value("kernel");
             if !owner_and_name(kernel) {
                 return Err("add kaggle needs --kernel OWNER/SLUG, as in kaggle.com/code/OWNER/SLUG".into());
@@ -346,6 +363,7 @@ fn display_command(command: &[String]) -> String {
 }
 
 fn run(o: &Options) -> Result<(), String> {
+    o.takes("run", &["--name", "--stall"])?;
     let first = o.command.first().ok_or("nothing to run; put the command after --")?;
     o.at_most(1)?;
     let name = o.values.get("name").filter(|name| !name.is_empty()).unwrap_or(first);
@@ -475,11 +493,13 @@ fn unused_id(jobs: &[Job], logs: &Path, mut next: impl FnMut() -> String) -> Str
 }
 
 fn list(o: &Options) -> Result<(), String> {
+    o.takes("list", &[])?;
     o.at_most(1)?;
     print_jobs(&Store::open().read()?, o.json)
 }
 
 fn check(o: &Options) -> Result<(), String> {
+    o.takes("check", &[])?;
     o.at_most(1)?;
     let store = Store::open();
     let results = check::probe_all(store.read()?, &System);
@@ -488,6 +508,7 @@ fn check(o: &Options) -> Result<(), String> {
 }
 
 fn remove(o: &Options) -> Result<(), String> {
+    o.takes("remove", &[])?;
     let id = o.positional.get(1).ok_or("which job? deadbeat remove ID")?;
     o.at_most(2)?;
     let found = Store::open().update(|jobs| {
@@ -506,6 +527,7 @@ fn remove(o: &Options) -> Result<(), String> {
 }
 
 fn install_skill(o: &Options) -> Result<(), String> {
+    o.takes("skill install", &[])?;
     o.at_most(2)?;
     let root = std::env::var_os("DEADBEAT_SKILL_DIR")
         .filter(|dir| !dir.is_empty())
