@@ -4,6 +4,8 @@ use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,8 @@ use crate::store::{Job, Store};
 
 const ALERTS: [&str; 4] = ["stalled", "done", "failed", "ended"];
 const MAX_REMOTE_OUTPUT: usize = 64 * 1024;
+/// How long a probe's output may stay open once the probe has exited.
+const LEFTOVER_WAIT: Duration = Duration::from_millis(500);
 
 fn bounded_output(input: &[u8], limit: usize) -> Vec<u8> {
     input.iter().take(limit).copied().collect()
@@ -52,21 +56,46 @@ fn run(command: &probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
     run_within(command, Duration::from_secs(60), Duration::from_secs(10))
 }
 
-fn read_bounded(mut pipe: impl Read, limit: usize) -> Vec<u8> {
-    let mut out = Vec::new();
+fn read_bounded(mut pipe: impl Read, limit: usize, kept: &Mutex<Vec<u8>>) {
     let mut chunk = [0u8; 8192];
     loop {
         match pipe.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
-                if out.len() < limit {
-                    out.extend_from_slice(&chunk[..read.min(limit - out.len())]);
-                }
+                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = limit.saturating_sub(kept.len());
+                kept.extend(bounded_output(&chunk[..read], room));
             }
             Err(_) => break,
         }
     }
-    out
+}
+
+/// One of a probe's outputs, read on a thread of its own so that a full pipe
+/// never holds the probe up.
+struct Output {
+    kept: Arc<Mutex<Vec<u8>>>,
+    /// disconnected once the thread has read everything
+    reading: Receiver<()>,
+}
+
+impl Output {
+    fn read(pipe: impl Read + Send + 'static) -> Self {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let (done, reading) = mpsc::channel();
+        let into = Arc::clone(&kept);
+        thread::spawn(move || {
+            let _done: Sender<()> = done;
+            read_bounded(pipe, MAX_REMOTE_OUTPUT, &into);
+        });
+        Output { kept, reading }
+    }
+
+    /// What was read, waiting for the rest until `deadline` at the latest.
+    fn take(self, deadline: Instant) -> Vec<u8> {
+        let _ = self.reading.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        std::mem::take(&mut *self.kept.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 /// Runs a probe, asks it to stop after `limit`, and kills it once a further
@@ -97,10 +126,8 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
     }
     match process.spawn() {
         Ok(mut child) => {
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let out_thread = stdout.map(|pipe| thread::spawn(move || read_bounded(pipe, MAX_REMOTE_OUTPUT)));
-            let err_thread = stderr.map(|pipe| thread::spawn(move || read_bounded(pipe, MAX_REMOTE_OUTPUT)));
+            let stdout = child.stdout.take().map(Output::read);
+            let stderr = child.stderr.take().map(Output::read);
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break status,
@@ -121,20 +148,18 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
                     },
                 }
             };
-            let output = bounded_output(
-                &out_thread.map_or(Vec::new(), |thread| thread.join().unwrap_or_default()),
-                MAX_REMOTE_OUTPUT,
-            );
-            let error = bounded_output(
-                &err_thread.map_or(Vec::new(), |thread| thread.join().unwrap_or_default()),
-                MAX_REMOTE_OUTPUT,
-            );
+            let took = started.elapsed();
+            // Something the probe left running, such as ssh's ControlPersist
+            // master, may hold the pipes open for hours. What the probe itself
+            // wrote is in them by now, so the wait for their end is short.
+            let deadline = Instant::now() + LEFTOVER_WAIT;
+            let [output, error] = [stdout, stderr].map(|out| out.map_or(Vec::new(), |out| out.take(deadline)));
             // timeout(1) kills its whole group, itself included, so then it
             // has no exit code to give. It exits 137 if the probe was gone
             // before it could. Only the time tells either from a probe that
             // something else killed.
             let killed = status.signal() == Some(libc::SIGKILL) || status.code() == Some(137);
-            let code = if killed && started.elapsed() >= limit { 124 } else { status.code().unwrap_or(255) };
+            let code = if killed && took >= limit { 124 } else { status.code().unwrap_or(255) };
             let err = match code {
                 124 => format!("Timed out after {} seconds", limit.as_secs_f64()).into_bytes(),
                 127 => format!("{} not found", command.program).into_bytes(),
