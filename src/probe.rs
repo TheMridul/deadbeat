@@ -1704,6 +1704,17 @@ mod tests {
         assert!(err.contains("Your session has expired"), "{err}");
     }
 
+    #[test]
+    fn a_check_opens_none_of_the_tunnels_in_the_ssh_configuration() {
+        // The user's own session holds the port. With ExitOnForwardFailure a
+        // second ssh gives up over it, and without, a check could take the
+        // port just before the user connects.
+        let config = "LocalForward 8888 localhost:8888\nExitOnForwardFailure yes\n";
+        let Some(output) = through_ssh(config, &["-G"]) else { return };
+        let settings = String::from_utf8(output.stdout).unwrap();
+        assert!(settings.contains("clearallforwardings yes\n"), "{settings}");
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
