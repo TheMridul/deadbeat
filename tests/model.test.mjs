@@ -69,7 +69,7 @@ test("follow commands are argv lists that refuse odd input", () => {
   assert.equal(Model.followCommand(job("local", { log: "relative.log" })), null)
   assert.equal(Model.followCommand(job("ssh", { host: "-oProxyCommand=evil", log: "x" })), null)
   const ssh = Model.followCommand(job("ssh", { host: "box", log: "~/a 'b'.log" }))
-  assert.equal(ssh[4], `tail -n 50 -f "$HOME"/'a '\\''b'\\''.log'`)
+  assert.equal(ssh[4], `tail -n 50 -f -- "$HOME"/'a '\\''b'\\''.log'`)
   assert.equal(Model.followCommand(job("git", { repo: "o/r;rm -rf", branch: "main" })), null)
   assert.equal(Model.followCommand(job("git", { repo: "o/r", branch: "a/b" }))[1], "https://github.com/o/r/commits/a%2Fb")
   assert.equal(Model.followCommand(job("ec2", { instance: "i-0abc", region: "us-east-1" }))[1],
