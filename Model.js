@@ -16,9 +16,16 @@ function text(value, limit) {
 }
 
 // Text that names a file, host, page or job. Cut short it would name another,
-// so past the limit it is as good as missing.
+// so past the limit it is as good as missing. So is one with half a character
+// in it, which no file or page has.
 function exact(value, limit) {
-  return typeof value === "string" && value.length <= limit ? value : ""
+  if (typeof value !== "string" || value.length > limit) return ""
+  try {
+    encodeURIComponent(value)
+  } catch (e) {
+    return ""
+  }
+  return value
 }
 
 // Text for a label, which would grow by a line for each newline in it. A
