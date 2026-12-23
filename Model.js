@@ -123,8 +123,11 @@ function ago(then, now) {
   return { key: "time.days", count: Math.floor(s / 86400) }
 }
 
+// Quotes for whatever shell a remote user logs in with. fish reads a backslash
+// inside single quotes as an escape and sh does not, so every backslash goes
+// outside them, where both read two as one.
 function shellQuote(value) {
-  return "'" + String(value).replace(/'/g, "'\\''") + "'"
+  return "'" + String(value).replace(/['\\]/g, "'\\$&'") + "'"
 }
 
 // A path for a remote shell, keeping a leading ~/ working.
@@ -140,8 +143,9 @@ function followCommand(job) {
   var s = job.spec
   if (job.kind === "local" && s.log.charAt(0) === "/")
     return ["xdg-terminal-exec", "less", "+F", s.log]
+  // No variable for the path: fish has no f=... to set one.
   if (job.kind === "ssh" && s.host && s.host.charAt(0) !== "-")
-    return ["xdg-terminal-exec", "ssh", "-t", s.host, "f=" + remotePath(s.log) + "; tail -n 50 -f \"$f\""]
+    return ["xdg-terminal-exec", "ssh", "-t", s.host, "tail -n 50 -f " + remotePath(s.log)]
   if (job.kind === "git" && /^[\w.-]+\/[\w.-]+$/.test(s.repo))
     return ["xdg-open", "https://github.com/" + s.repo + "/commits/" + encodeURIComponent(s.branch)]
   if (job.kind === "ec2" && /^i-[0-9a-f]+$/.test(s.instance)) {
