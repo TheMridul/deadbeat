@@ -24,10 +24,15 @@ impl Clock for System {
             let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             // SAFETY: clock_gettime only writes the timespec it is given.
             unsafe { libc::clock_gettime(clock, &raw mut time) };
-            time.tv_sec
+            time
         };
-        (read(libc::CLOCK_BOOTTIME) - read(libc::CLOCK_MONOTONIC)).max(0)
+        seconds_between(read(libc::CLOCK_MONOTONIC), read(libc::CLOCK_BOOTTIME))
     }
+}
+
+/// Whole seconds from one reading to a later one, and 0 if it is not later.
+fn seconds_between(from: libc::timespec, to: libc::timespec) -> i64 {
+    (to.tv_sec - from.tv_sec).max(0)
 }
 
 #[cfg(test)]
