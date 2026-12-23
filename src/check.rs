@@ -638,6 +638,29 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_that_outlives_its_time_leaves_nothing_running() {
+        // The last one also stops timeout(1), which then cannot kill anything.
+        for before in ["", "trap '' TERM; ", "kill -STOP $PPID; "] {
+            let hangs = script(&format!("echo $PPID $$; {before}sleep 60 & echo $!; wait; sleep 60"));
+            let started = Instant::now();
+            let (code, out, err) = text(run_within(&hangs, Duration::from_millis(300), Duration::from_millis(200)));
+            assert_eq!((code, err.as_str()), (124, "Timed out after 0.3 seconds"), "{before:?}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{before:?}");
+            let pids: Vec<i64> = out.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+            assert_eq!(pids.len(), 3, "{out}");
+            // Its parent is this process, which has to have reaped it.
+            assert!(!Path::new(&format!("/proc/{}", pids[0])).exists(), "{before:?}");
+            for pid in pids {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !probe::start_ticks(pid).is_empty() {
+                    assert!(Instant::now() < deadline, "{before:?}: {pid} still runs");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_program_can_neither_prompt_nor_page() {
         let (code, out, _) = sh("cat; echo \"[$GH_PROMPT_DISABLED][${AWS_PAGER-unset}][$DBUS_SESSION_BUS_ADDRESS]\"");
         assert_eq!((code, out.as_str()), (0, "[1][][unix:path=/nonexistent]\n"));
