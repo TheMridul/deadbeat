@@ -533,6 +533,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
 /// Runs one command line, without the program's name.
 pub fn main(args: &[String]) -> ExitCode {
+    // A parent that ignores SIGCHLD passes that on, and then no probe or
+    // notify-send could be waited for: every one would count as failed.
+    // SAFETY: the default action runs no code of ours.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     match dispatch(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
