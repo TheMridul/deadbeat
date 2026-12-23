@@ -1773,6 +1773,12 @@ mod tests {
         assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"));
     }
 
+    #[test]
+    fn tabs_keep_the_columns_of_a_line_apart() {
+        assert_eq!(last_line(b"epoch\tloss\n12\t0.034\n"), "12 0.034");
+        assert_eq!(last_line(b"\t12\t0.034\t\n"), "12 0.034");
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
