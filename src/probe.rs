@@ -1646,6 +1646,40 @@ mod tests {
         assert_eq!((job.state.as_str(), job.suspended), ("running", 900));
     }
 
+    /// Runs an ssh job's command with this as the user's ssh configuration.
+    /// Every host is reached through a program, so nothing leaves the machine.
+    /// None where ssh is not installed.
+    fn through_ssh(config: &str, more: &[&str]) -> Option<std::process::Output> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        fs::write(&file, config.replace("DIR", dir.path().to_str().unwrap())).unwrap();
+        let mut ssh = std::process::Command::new("ssh");
+        ssh.arg("-F").arg(&file).args(more).args(command(&self::ssh()).unwrap().args);
+        match ssh.stdin(std::process::Stdio::null()).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            output => Some(output.unwrap()),
+        }
+    }
+
+    /// A proxy that fails the way one through SSM does without a login.
+    const EXPIRED_PROXY: &str =
+        "ProxyCommand sh -c \"echo 'Your session has expired. Please reauthenticate.' >&2; exit 1\"\n";
+
+    #[test]
+    fn a_proxy_error_is_seen_when_the_user_shares_connections() {
+        let config = format!("{EXPIRED_PROXY}ControlMaster auto\nControlPath DIR/%C\nControlPersist 5\n");
+        let Some(output) = through_ssh(&config, &[]) else { return };
+        let mut job = ssh();
+        evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "AWS session ended; run aws login"));
+        // Nor is a connection the user has open used, which could hang or die
+        // with it.
+        let settings = through_ssh(&config, &["-G"]).unwrap().stdout;
+        let settings = String::from_utf8(settings).unwrap();
+        assert!(settings.contains("controlmaster false\n"), "{settings}");
+        assert!(!settings.contains("controlpath"), "{settings}");
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
