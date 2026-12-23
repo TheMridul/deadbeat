@@ -435,7 +435,7 @@ pub fn start(
             Ok(())
         });
     }
-    let child = shell.spawn().map_err(|e| format!("could not start timeout: {e}"))?;
+    let mut child = shell.spawn().map_err(|e| format!("could not start timeout: {e}"))?;
     let pid = i64::from(child.id());
     // A signal between the trap and the subshell would be lost, and the
     // command would start all the same. The subshell opens the log once it has
@@ -471,8 +471,18 @@ pub fn start(
     };
     if let Err(message) = store.update(|jobs| jobs.push(job.clone())) {
         // Unwatched, nobody would hear about it; stop it rather than leave it.
-        // SAFETY: kill has no memory effects; -pid is the job's own session.
-        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
+        // SAFETY: kill has no memory effects; -pid is the job's own session,
+        // and nothing else can have that pid before the child is waited for.
+        let signal = |signal| unsafe { libc::kill(-(pid as libc::pid_t), signal) };
+        signal(libc::SIGTERM);
+        // Two seconds to clean up, for a command that does not just stop.
+        for _ in 0..200 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return Err(message);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        signal(libc::SIGKILL);
         return Err(message);
     }
     Ok(job)
