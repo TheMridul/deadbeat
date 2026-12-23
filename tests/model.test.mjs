@@ -50,6 +50,19 @@ test("text of many lines takes one line of the panel", () => {
   assert.deepEqual([job.name, job.detail, job.source], ["night run", "step 1 step 2", "sh -c 'set -e make make check '"])
 })
 
+test("a long list keeps the jobs that still matter", () => {
+  // Jobs are added at the end, and finished ones stay until someone clears them.
+  const old = (state) => Array.from({ length: 300 }, (_, i) => ({ id: `${state}${i}`, state, activity: i + 1 }))
+  const live = [{ id: "stuck", state: "stalled" }, { id: "train", state: "running" }, { id: "lost", state: "unknown" }]
+  const jobs = Model.parseJobs(file([live[0], ...old("failed"), ...old("done"), ...live.slice(1)]))
+  assert.equal(jobs.length, 200)
+  assert.deepEqual(jobs.filter((job) => !/\d/.test(job.id)).map((job) => job.id).sort(), ["lost", "stuck", "train"])
+  // Then the latest failures.
+  assert.equal(jobs.filter((job) => job.state === "failed").length, 197)
+  assert.ok(jobs.some((job) => job.id === "failed299"))
+  assert.ok(!jobs.some((job) => job.id === "failed0"))
+})
+
 test("problems sort first and the bar counts them", () => {
   const jobs = Model.parseJobs(file([
     { id: "a", state: "done", activity: 5 },
