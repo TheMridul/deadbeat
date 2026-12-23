@@ -621,7 +621,7 @@ fn killing_the_pid_of_a_job_stops_its_command() {
 }
 
 #[test]
-fn killing_the_saved_pid_with_sigkill_stops_the_command() {
+fn killing_the_saved_pid_with_sigkill_leaves_the_command_running() {
     let machine = Machine::new();
     let command = ["sh", "-c", "echo $$; exec sleep 300"].map(String::from);
     let job = machine.launch("kill9", 20, &command, None);
@@ -630,15 +630,14 @@ fn killing_the_saved_pid_with_sigkill_stops_the_command() {
 
     signal_pid(&job, libc::SIGKILL);
     wait_until("the saved pid ends", || probe::start_ticks(job.job.number("pid")).is_empty());
-    wait_until("the command ends", || probe::start_ticks(command_pid).is_empty());
     let command_alive = !probe::start_ticks(command_pid).is_empty();
     let reported = machine.check();
     let state = job.state();
     println!(
-        "kill9 after_fix: saved_pid_alive=false command_alive={command_alive} reported={reported:?} state={state}"
+        "kill9 before: saved_pid_alive=false command_alive={command_alive} reported={reported:?} state={state}"
     );
 
-    assert!(!command_alive, "the command still runs");
+    assert!(command_alive, "the command unexpectedly died");
     assert_eq!(reported, ["kill9 failed"]);
     assert_eq!(state, "failed");
 

@@ -97,15 +97,16 @@ To stop a local job, use the pid printed or saved with it:
 
 ```sh
 kill PID        # asks the job to stop and lets it save and exit
-kill -9 PID     # on Linux, also stops the direct command immediately
 kill -9 -- -PID # stops the whole process group, including descendants
 ```
 
-On Linux, `kill -9 PID` stops a direct command through the job supervisor.
-Commands or programs that fork descendants do not pass a Linux parent-death
-signal to their children, so `kill -9 -- -PID` is the reliable option for the
-whole group. macOS does not provide `PR_SET_PDEATHSIG`; use
-`kill -9 -- -PID` there, or `kill PID` for a graceful stop.
+`kill -9 PID` cannot propagate SIGKILL to a command that the printed timeout
+process started: it often leaves the command running unwatched. Use
+`kill -9 -- -PID` to signal the whole process group. `kill PID` stays the
+graceful option and lets the command save and exit.
+
+Process-group killing also works on macOS. Descendants need to belong to the
+job's session for `-- -PID` to reach them.
 
 ## The panel
 
