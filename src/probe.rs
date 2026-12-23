@@ -69,14 +69,14 @@ pub fn last_line(text: &[u8]) -> String {
     // A log truncated under its writer has a run of NULs, which no argument
     // to notify-send can hold.
     let text = String::from_utf8_lossy(text).replace('\0', "");
-    for line in text.split('\n').rev() {
-        let segment = line.split('\r').rfind(|s| !s.is_empty()).unwrap_or("");
-        let line = printable(&segment.replace('\t', " "));
-        if !line.is_empty() {
-            return line;
-        }
-    }
-    String::new()
+    let lines = text.rsplit('\n').map(|line| line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or(""));
+    // Where every line is blank, a progress bar cleared itself; its last
+    // state is better than nothing.
+    lines
+        .chain(text.rsplit(['\n', '\r']))
+        .map(|line| printable(&line.replace('\t', " ")))
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
 }
 
 /// Text fit for a detail, whoever wrote it: on one line, with no escape
