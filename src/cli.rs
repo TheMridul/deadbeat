@@ -125,6 +125,48 @@ fn say(text: &str) -> Result<(), String> {
     }
 }
 
+fn terminal_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\x1b' {
+            i += 1;
+            if chars.get(i) == Some(&'[') {
+                i += 1;
+                while i < chars.len() {
+                    let final_byte = chars[i];
+                    i += 1;
+                    if ('@'..='~').contains(&final_byte) {
+                        break;
+                    }
+                }
+            } else if chars.get(i) == Some(&']') {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\x07' {
+                        i += 1;
+                        break;
+                    }
+                    if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if !chars[i].is_control() {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
 fn print_json(value: &Value) -> Result<(), String> {
     say(&format!("{value}\n"))
 }
@@ -146,9 +188,15 @@ fn print_jobs(jobs: &[Job], as_json: bool) -> Result<(), String> {
     }
     let mut lines = Vec::new();
     for job in jobs {
-        lines.push(format!("{}  {:<8}{}  ({})\n", job.id, job.state, job.name, job.source()));
+        lines.push(format!(
+            "{}  {:<8}{}  ({})\n",
+            terminal_text(&job.id),
+            terminal_text(&job.state),
+            terminal_text(&job.name),
+            terminal_text(&job.source()),
+        ));
         if !job.detail.is_empty() {
-            lines.push(format!("        {}\n", job.detail));
+            lines.push(format!("        {}\n", terminal_text(&job.detail)));
         }
     }
     say(&lines.concat())
@@ -335,6 +383,7 @@ pub fn start(
     unsafe {
         shell.pre_exec(|| {
             libc::setsid();
+            libc::umask(0o077);
             Ok(())
         });
     }
@@ -486,6 +535,7 @@ pub fn main(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
     use super::*;
@@ -558,6 +608,11 @@ mod tests {
         assert_eq!(message(parse(&strings(&["list", "--jsn"]))), "unknown option --jsn");
         // Values come as the next argument only.
         assert_eq!(message(parse(&strings(&["run", "--name=x", "--", "ls"]))), "unknown option --name=x");
+    }
+
+    #[test]
+    fn terminal_text_removes_control_characters() {
+        assert_eq!(terminal_text("safe\x1b[31mred\x07\tline\nnext"), "saferedlinenext");
     }
 
     #[test]
@@ -694,6 +749,9 @@ mod tests {
         wait_until("an exit code", || fs::read_to_string(job.text("exit")).is_ok_and(|code| code == "4\n"));
         // Both streams, from the directory asked for.
         assert_eq!(fs::read_to_string(job.text("log")).unwrap(), format!("{}\noops\n", work.display()));
+        for path in [job.text("log"), job.text("exit")] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

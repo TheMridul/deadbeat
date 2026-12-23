@@ -8,7 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::hash::{BuildHasher, Hasher};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -157,6 +157,8 @@ impl Store {
             .mode(0o700)
             .create(self.log_dir())
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
+        fs::set_permissions(self.log_dir(), Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot protect {}: {e}", self.log_dir().display()))?;
         fs::set_permissions(&self.dir, Permissions::from_mode(0o700))
             .map_err(|e| format!("cannot protect {}: {e}", self.dir.display()))?;
         let lock_path = self.dir.join("jobs.lock");
@@ -164,8 +166,11 @@ impl Store {
             .create(true)
             .truncate(false)
             .write(true)
+            .mode(0o600)
             .open(&lock_path)
             .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+        fs::set_permissions(&lock_path, Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot protect {}: {e}", lock_path.display()))?;
         acquire(&lock, &lock_path, self.patience)?;
         let mut jobs = self.read()?;
         let result = change(&mut jobs);
@@ -183,7 +188,11 @@ impl Store {
         text.push('\n');
         let saved = fs::write(&tmp, text)
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
-            .and_then(|()| fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display())));
+            .and_then(|()| fs::set_permissions(&tmp, Permissions::from_mode(0o600))
+                .map_err(|e| format!("cannot protect {}: {e}", tmp.display())))
+            .and_then(|()| fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display())))
+            .and_then(|()| fs::set_permissions(&path, Permissions::from_mode(0o600))
+                .map_err(|e| format!("cannot protect {}: {e}", path.display())));
         if saved.is_err() {
             // On a full disk every check would leave another one behind.
             let _ = fs::remove_file(&tmp);
@@ -278,6 +287,17 @@ mod tests {
         store.update(|_| ()).unwrap();
         let mode = fs::metadata(dir.path().join("deadbeat")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn state_files_and_lock_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.update(|jobs| jobs.push(Job::default())).unwrap();
+        for path in [store.path(), store.dir.join("jobs.lock")] {
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

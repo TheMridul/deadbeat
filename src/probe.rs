@@ -74,7 +74,7 @@ pub fn last_line(text: &[u8]) -> String {
         let cleaned = strip_ansi(segment);
         let trimmed = cleaned.trim();
         if !trimmed.is_empty() {
-            return trimmed.chars().take(200).collect();
+            return trimmed.chars().filter(|ch| !ch.is_control()).take(200).collect();
         }
     }
     String::new()

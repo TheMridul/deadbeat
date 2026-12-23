@@ -41,6 +41,8 @@ run completes or fails (a failed run's output holds its log), as a job of its
 own, so you hear when the download finishes too. Deadbeat finds the `kaggle`
 CLI on the PATH or in `./.venv/bin/` when you add the job, or takes
 `--kaggle PATH`, and uses the sign-in that CLI already has.
+The downloader does not pass Kaggle's forced-overwrite option, so existing
+files with matching names in `DIR` are left alone or reported as conflicts.
 
 Notifications go through `notify-send`, so Do Not Disturb silences them like
 any other app's. When one cannot be shown, say before the desktop has started,

@@ -1,6 +1,7 @@
 //! Checking every job at once, and the notifications that come out of it.
 
-use std::os::unix::process::ExitStatusExt;
+use std::io::Read;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -11,6 +12,11 @@ use crate::probe;
 use crate::store::{Job, Store};
 
 const ALERTS: [&str; 4] = ["stalled", "done", "failed", "ended"];
+const MAX_REMOTE_OUTPUT: usize = 64 * 1024;
+
+fn bounded_output(input: &[u8], limit: usize) -> Vec<u8> {
+    input.iter().take(limit).copied().collect()
+}
 
 /// Whether a job in this state is over.
 fn is_over(state: &str) -> bool {
@@ -46,6 +52,23 @@ fn run(command: &probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
     run_within(command, Duration::from_secs(60), Duration::from_secs(10))
 }
 
+fn read_bounded(mut pipe: impl Read, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if out.len() < limit {
+                    out.extend_from_slice(&chunk[..read.min(limit - out.len())]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
 /// Runs a probe, asks it to stop after `limit`, and kills it once a further
 /// `grace` has passed.
 fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i32, Vec<u8>, Vec<u8>) {
@@ -54,7 +77,8 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
     // prompt, because nobody is there to answer.
     // --kill-after: a probe that ignores TERM would otherwise hold up the
     // whole check, and every other job's notification with it.
-    let output = Command::new("timeout")
+    let mut process = Command::new("timeout");
+    process
         .args([format!("--kill-after={}", grace.as_secs_f64()), limit.as_secs_f64().to_string()])
         .arg(&command.program)
         .args(&command.args)
@@ -63,21 +87,60 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
         .env("GH_PROMPT_DISABLED", "1")
         .env("AWS_PAGER", "")
         .stdin(Stdio::null())
-        .output();
-    match output {
-        Ok(output) => {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        process.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    match process.spawn() {
+        Ok(mut child) => {
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let out_thread = stdout.map(|pipe| thread::spawn(move || read_bounded(pipe, MAX_REMOTE_OUTPUT)));
+            let err_thread = stderr.map(|pipe| thread::spawn(move || read_bounded(pipe, MAX_REMOTE_OUTPUT)));
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if started.elapsed() < limit + grace + Duration::from_secs(1) => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) => {
+                        // SAFETY: pid is a child started just above and > 1.
+                        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                        break match child.wait() {
+                            Ok(status) => status,
+                            Err(_) => return (255, Vec::new(), b"probe crashed".to_vec()),
+                        };
+                    }
+                    Err(_) => break match child.wait() {
+                        Ok(status) => status,
+                        Err(_) => return (255, Vec::new(), b"probe crashed".to_vec()),
+                    },
+                }
+            };
+            let output = bounded_output(
+                &out_thread.map_or(Vec::new(), |thread| thread.join().unwrap_or_default()),
+                MAX_REMOTE_OUTPUT,
+            );
+            let error = bounded_output(
+                &err_thread.map_or(Vec::new(), |thread| thread.join().unwrap_or_default()),
+                MAX_REMOTE_OUTPUT,
+            );
             // timeout(1) kills its whole group, itself included, so then it
             // has no exit code to give. It exits 137 if the probe was gone
             // before it could. Only the time tells either from a probe that
             // something else killed.
-            let killed = output.status.signal() == Some(libc::SIGKILL) || output.status.code() == Some(137);
-            let code = if killed && started.elapsed() >= limit { 124 } else { output.status.code().unwrap_or(255) };
+            let killed = status.signal() == Some(libc::SIGKILL) || status.code() == Some(137);
+            let code = if killed && started.elapsed() >= limit { 124 } else { status.code().unwrap_or(255) };
             let err = match code {
                 124 => format!("Timed out after {} seconds", limit.as_secs_f64()).into_bytes(),
                 127 => format!("{} not found", command.program).into_bytes(),
-                _ => output.stderr,
+                _ => error,
             };
-            (code, output.stdout, err)
+            (code, output, err)
         }
         Err(e) => (127, Vec::new(), format!("cannot run timeout: {e}").into_bytes()),
     }
@@ -184,7 +247,7 @@ pub fn output_download(job: &Job) -> Option<(String, Vec<String>, String)> {
     if job.kind != "kaggle" || dir.is_empty() || !(job.state == "done" || job.state == "failed") {
         return None;
     }
-    let command = [job.text("cli"), "kernels", "output", job.text("kernel"), "-p", dir, "-o"];
+    let command = [job.text("cli"), "kernels", "output", job.text("kernel"), "-p", dir];
     Some((format!("{} output", job.name), command.map(String::from).to_vec(), dir.to_string()))
 }
 
@@ -232,6 +295,12 @@ fn notify(job: &Job) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn remote_output_is_bounded() {
+        assert_eq!(bounded_output(b"abc", 3).len(), 3);
+        assert_eq!(bounded_output(b"abcdef", 3), b"abc");
+    }
+
     /// A merge long after every check: the clock was never set back.
     fn merge(stored: &mut [Job], results: &[Job]) -> Alerts {
         super::merge(stored, results, i64::MAX)
@@ -276,6 +345,28 @@ mod tests {
         assert_eq!((jobs[0].state.as_str(), jobs[0].notified.as_str()), ("done", "done"));
         // So the next check does not announce it again.
         assert_eq!(merge(&mut jobs, &[Job { checked: 400, ..newer }]).new.len(), 0);
+    }
+
+    #[test]
+    fn an_old_running_result_does_not_reset_a_newer_notification_marker() {
+        let mut jobs = vec![Job {
+            id: "a".into(),
+            kind: "ssh".into(),
+            state: "stalled".into(),
+            checked: 200,
+            notified: "stalled".into(),
+            ..Job::default()
+        }];
+        let old = Job {
+            id: "a".into(),
+            kind: "ssh".into(),
+            state: "running".into(),
+            checked: 100,
+            notified: "stalled".into(),
+            ..Job::default()
+        };
+        assert_eq!(merge(&mut jobs, &[old]).new.len(), 0);
+        assert_eq!((jobs[0].state.as_str(), jobs[0].checked, jobs[0].notified.as_str()), ("stalled", 200, "stalled"));
     }
 
     #[test]
@@ -335,7 +426,7 @@ mod tests {
         job.spec = spec.as_object().unwrap().clone();
         let (name, command, dir) = output_download(&job).unwrap();
         assert_eq!((name.as_str(), dir.as_str()), ("train output", "/out"));
-        assert_eq!(command, ["/v/kaggle", "kernels", "output", "me/train", "-p", "/out", "-o"]);
+        assert_eq!(command, ["/v/kaggle", "kernels", "output", "me/train", "-p", "/out"]);
         job.state = "failed".into();
         assert!(output_download(&job).is_some());
         job.state = "stalled".into();

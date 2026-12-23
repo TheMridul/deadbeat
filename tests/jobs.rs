@@ -73,7 +73,7 @@ echo "gh: Not Found (HTTP 404)" >&2; exit 1"#,
         "kaggle",
         r#"case "$*" in
   "kernels status me/train") cat "$replies/kaggle" && exit ;;
-  "kernels output me/train -p "*" -o") echo "to $5 from $PWD" && exit ;;
+  "kernels output me/train -p "*) echo "to $5 from $PWD" && exit ;;
 esac
 echo "Connection reset by peer" >&2; exit 1"#,
     ),
