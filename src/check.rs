@@ -534,6 +534,28 @@ mod tests {
         assert_eq!((code, err.as_str()), (124, "Timed out after 0.5 seconds"));
     }
 
+    /// Kills the process whose pid ends some output, and returns the rest.
+    fn kill_the_one_left_behind(out: &str) -> &str {
+        let (rest, pid) = out.trim_end().rsplit_once('\n').expect("a pid on the last line");
+        let pid: libc::pid_t = pid.parse().unwrap();
+        assert!(pid > 1);
+        // SAFETY: kill has no memory effects; the pid is that of a sleep the
+        // probe just started, which nothing else ends.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "already gone");
+        rest
+    }
+
+    #[test]
+    fn a_process_the_probe_leaves_behind_does_not_hold_up_the_check() {
+        // As ssh with ControlPersist does: the master outlives the command, in
+        // a session of its own, with the same stdout and stderr.
+        let started = Instant::now();
+        let (code, out, err) = sh("echo hi; echo why >&2; setsid sleep 8 & echo $!; exit 3");
+        let took = started.elapsed();
+        assert_eq!((code, kill_the_one_left_behind(&out), err.as_str()), (3, "hi", "why\n"));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
     #[test]
     fn a_program_can_neither_prompt_nor_page() {
         let (code, out, _) = sh("cat; echo \"[$GH_PROMPT_DISABLED][${AWS_PAGER-unset}][$DBUS_SESSION_BUS_ADDRESS]\"");
