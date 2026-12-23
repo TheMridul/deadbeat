@@ -1769,6 +1769,8 @@ mod tests {
             "The SSO session associated with this profile has expired or is otherwise invalid.",
             "An error occurred (ExpiredTokenException) when calling the StartSession operation: The security token \
              included in the request is expired",
+            "An error occurred (RequestExpired) when calling the StartSession operation: Request has expired.",
+            "Credentials were refreshed, but the refreshed credentials are still expired.",
         ] {
             let mut job = ssh();
             let err = format!("{err}\nConnection closed by UNKNOWN port 65535\n");
@@ -2100,7 +2102,7 @@ mod tests {
             ) {
                 let created = if same { activity } else { created };
                 let mut job =
-                    Job { created, activity, stall_minutes, suspended, suspend_seen, ..alive(Path::new("/nonexistent")) };
+                    Job { created, stall_minutes, activity, suspended, suspend_seen, ..alive(Path::new("/nonexistent")) };
                 evaluate_local(&mut job, now, asleep);
                 prop_assert!(["running", "stalled"].contains(&job.state.as_str()), "{}", job.state);
                 prop_assert_eq!((job.activity, job.checked, job.suspend_seen), (created, now, asleep));
