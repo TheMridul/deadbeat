@@ -52,11 +52,12 @@ or fails to send.
 
 ## Install
 
-Build and install the tool as an Arch package, then start its timer:
+Build and install the tool as an Arch package from its release tag, then start
+its timer. To update, run the same steps for the new version:
 
 ```sh
-git clone https://github.com/TheMridul/deadbeat && cd deadbeat/pkgbuild
-makepkg -si
+git clone --branch v0.4.1 https://github.com/TheMridul/deadbeat deadbeat-0.4.1
+cd deadbeat-0.4.1/pkgbuild && makepkg -si
 systemctl --user enable --now deadbeat.timer
 deadbeat skill install    # teaches coding agents to use it
 ```
@@ -67,8 +68,8 @@ Then add the bar plugin on Omarchy:
 omarchy plugin add https://github.com/TheMridul/deadbeat.git --enable
 ```
 
-The plugin needs the `deadbeat` tool; without it, the panel shows how to
-install it. By default the icon hides when there are no jobs.
+The plugin needs `deadbeat` 0.4.1 or newer; without it, the panel shows no
+jobs, only how to install it. By default the icon hides when there are no jobs.
 
 ## Remove
 

@@ -6,6 +6,9 @@
 
 var MAX_JOBS = 200
 var MAX_TEXT = 300
+// The oldest backend the panel works with, and the release its install steps
+// pin. Older ones can leave a stopped job's command running.
+var BACKEND = "0.4.1"
 var STATES = ["running", "stalled", "done", "failed", "ended", "unknown"]
 
 function text(value, limit) {
@@ -14,6 +17,25 @@ function text(value, limit) {
 
 function number(value) {
   return typeof value === "number" && isFinite(value) ? Math.floor(value) : 0
+}
+
+// What `deadbeat version` printed: "ok", "old", or "missing" when it is not a
+// release version at all.
+function backend(raw) {
+  var found = /^deadbeat (\d+)\.(\d+)\.(\d+)\s*$/.exec(text(raw))
+  if (!found) return "missing"
+  var least = BACKEND.split(".")
+  for (var i = 0; i < 3; i++) {
+    var difference = Number(found[i + 1]) - Number(least[i])
+    if (difference !== 0) return difference > 0 ? "ok" : "old"
+  }
+  return "ok"
+}
+
+// Its own directory, so that an older clone is not in the way.
+function installCommand() {
+  return "git clone --branch v" + BACKEND + " https://github.com/TheMridul/deadbeat deadbeat-" + BACKEND + "\n"
+    + "cd deadbeat-" + BACKEND + "/pkgbuild && makepkg -si"
 }
 
 function source(job) {

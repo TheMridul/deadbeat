@@ -1,6 +1,7 @@
 {
   "status.quiet": "सब शांत है",
   "status.notInstalled": "इंस्टॉल नहीं है",
+  "status.outdated": "अपडेट ज़रूरी है",
   "status.running": { "one": "%1 चल रहा है", "other": "%1 चल रहे हैं" },
   "status.stalled": { "one": "%1 अटका हुआ", "other": "%1 अटके हुए" },
   "status.failed": { "one": "%1 विफल", "other": "%1 विफल" },
@@ -19,6 +20,7 @@
   "notChecked": "अभी जाँचा नहीं गया",
   "empty": "अभी देखने को कुछ नहीं है। deadbeat run से कोई जॉब शुरू करें, या deadbeat add से किसी पर नज़र रखें। एजेंट दोनों कर सकते हैं।",
   "install": "जॉब पर नज़र रखने के लिए deadbeat इंस्टॉल करें:",
+  "update": "इस पैनल को नया deadbeat चाहिए। इसे ऐसे इंस्टॉल करें:",
   "removed": "%1 पर नज़र रखना बंद किया।",
   "undo": "पूर्ववत करें (U)",
   "more": { "one": "%1 और जॉब", "other": "%1 और जॉब" },
