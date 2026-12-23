@@ -69,47 +69,63 @@ pub fn last_line(text: &[u8]) -> String {
     // A log truncated under its writer has a run of NULs, which no argument
     // to notify-send can hold.
     let text = String::from_utf8_lossy(text).replace('\0', "");
-    for line in text.split('\n').rev() {
-        let segment = line.split('\r').rfind(|s| !s.is_empty()).unwrap_or("");
-        let cleaned = strip_ansi(segment);
-        let trimmed = cleaned.trim();
-        if !trimmed.is_empty() {
-            return trimmed.chars().filter(|ch| !ch.is_control()).take(200).collect();
-        }
-    }
-    String::new()
+    let lines = text.rsplit('\n').map(|line| line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or(""));
+    // Where every line is blank, a progress bar cleared itself; its last
+    // state is better than nothing.
+    lines
+        .chain(text.rsplit(['\n', '\r']))
+        .map(|line| printable(&line.replace('\t', " ")))
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
 }
 
-/// Drops CSI escape sequences such as colours and cursor moves, and the
-/// charset switch that `tput sgr0` prints before its reset.
+/// Text fit for a detail, whoever wrote it: on one line, with no escape
+/// sequences or control characters but tabs, and at most 200 characters.
+fn printable(text: &str) -> String {
+    let text = strip_ansi(text).replace(['\n', '\r'], " ");
+    let text: String = text.chars().filter(|ch| *ch == '\t' || !ch.is_control()).collect();
+    let short: String = text.trim().chars().take(200).collect();
+    short.trim_end().into()
+}
+
+/// Drops terminal escape sequences: colours, cursor moves, charsets, titles
+/// and links.
 fn strip_ansi(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let charset = chars.get(i + 1) == Some(&'(') && chars.get(i + 2).is_some_and(char::is_ascii_alphanumeric);
-        if chars[i] == '\x1b' && charset {
-            i += 3;
-            continue;
-        }
-        if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'[') {
-            let mut j = i + 2;
-            // Every parameter byte: digits, and the separators : ; < = > ?
-            while j < chars.len() && ('0'..='?').contains(&chars[j]) {
-                j += 1;
-            }
-            while j < chars.len() && (' '..='/').contains(&chars[j]) {
-                j += 1;
-            }
-            if j < chars.len() && ('@'..='~').contains(&chars[j]) {
-                i = j + 1;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
+    let mut parts = text.split('\x1b').peekable();
+    let mut out = parts.next().unwrap_or("").to_string();
+    while let Some(part) = parts.next() {
+        out += after_escape(part, parts.peek().is_some_and(|next| next.starts_with('\\')));
     }
     out
+}
+
+/// What is left of the text between an escape character and the next once the
+/// sequence it starts is dropped. `closed` is whether the next escape is the
+/// ESC \ that ends a string. A sequence cut short gives up only what can be
+/// no text of the line.
+fn after_escape(part: &str, closed: bool) -> &str {
+    let mut chars = part.chars();
+    let Some(kind) = chars.next() else { return "" };
+    let rest = chars.as_str();
+    let without_first = |text, last: fn(char) -> bool| str::strip_prefix(text, last).unwrap_or(text);
+    match kind {
+        '[' => {
+            // Every parameter byte: digits, and the separators : ; < = > ?
+            let rest = rest.trim_start_matches(|c| ('0'..='?').contains(&c));
+            let rest = rest.trim_start_matches(|c| (' '..='/').contains(&c));
+            without_first(rest, |c| ('@'..='~').contains(&c))
+        }
+        // Strings: a title or a link, which a bell may end too, and what
+        // tmux, graphics protocols and the like are sent.
+        ']' if rest.contains('\x07') => rest.split_once('\x07').map_or("", |(_, after)| after),
+        ']' | 'P' | 'X' | '^' | '_' | 'k' if closed => "",
+        ']' => rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(';'),
+        // A charset, as in the ESC ( B that `tput sgr0` prints before its reset.
+        ' '..='/' => without_first(rest, |c| ('0'..='~').contains(&c)),
+        // All that is defined of the two-character ones.
+        '0'..='_' | 'c' | 'n' | 'o' | '|' | '}' | '~' => rest,
+        _ => part,
+    }
 }
 
 /// Why a check failed, in one line. `aws` is whether AWS can be behind it
@@ -123,7 +139,11 @@ pub fn error_text(err: &[u8], code: i32, aws: bool) -> String {
     }
     // Hosts behind SSM and every aws call fail this way once `aws login` has
     // run out; say what to do rather than echo the CLI's noise.
-    if text.to_lowercase().contains("expired") || text.contains("aws login") || text.contains("ExpiredToken") {
+    // sshd says "expired" too, of a password, an account or a certificate.
+    let session_expired = text.to_lowercase().lines().any(|line| {
+        line.contains("expired") && ["token", "session", "request", "credential"].iter().any(|word| line.contains(word))
+    });
+    if session_expired || text.contains("aws login") {
         return "AWS session ended; run aws login".into();
     }
     if text.contains("Unable to locate credentials") {
@@ -197,15 +217,30 @@ pub fn command(job: &Job) -> Option<Command> {
             // the start of its line makes the whole log one line.
             let script = format!(
                 "f={}; echo; echo {SSH_MARKER}; date +%s; \
-                 if [ -e \"$f\" ]; then stat -L -c %Y \"$f\"; else echo -1; fi; \
-                 {pid_check}; [ -e \"$f\" ] && tail -n 3 \"$f\" | tail -c {SSH_LOG_BYTES}; true",
+                 if [ -e \"$f\" ]; then stat -L -c %Y -- \"$f\"; else echo -1; fi; \
+                 {pid_check}; [ -e \"$f\" ] && tail -n 3 -- \"$f\" | tail -c {SSH_LOG_BYTES}; true",
                 remote_path(job.text("log"))
             );
             // No shared connection: with ControlPersist the proxy runs in a
             // background master, and an SSM host's "session has expired"
             // error from aws never reaches us, leaving only "Connection closed".
+            // ControlPath=none also keeps off a connection already open, which
+            // ControlMaster=no alone would still use.
             // -- so a host such as -oProxyCommand=... is never read as an option.
-            let mut args = owned(&["-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "--"]);
+            // RemoteCommand=none: ssh refuses to run our script beside a command
+            // from the user's configuration. ClearAllForwardings: with
+            // ExitOnForwardFailure, a tunnel whose port the user's own session
+            // holds would end the check.
+            let options = [
+                "BatchMode=yes",
+                "ConnectTimeout=30",
+                "ControlMaster=no",
+                "ControlPath=none",
+                "RemoteCommand=none",
+                "ClearAllForwardings=yes",
+            ];
+            let mut args: Vec<String> = options.iter().flat_map(|option| owned(&["-o", option])).collect();
+            args.push("--".into());
             args.push(job.text("host").into());
             // The login shell may be fish, which cannot read this script.
             args.push(format!("sh -c {}", login_shell_quote(&script)));
@@ -335,7 +370,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
         }
         "ec2" => {
             let reply: Value = serde_json::from_slice(out).unwrap_or(Value::Null);
-            let field = |key: &str| reply.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+            let field = |key: &str| printable(reply.get(key).and_then(Value::as_str).unwrap_or(""));
             let state = field("state");
             if state.is_empty() {
                 return set(job, "unknown", "Unexpected reply from AWS");
@@ -359,7 +394,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             let failure = text
                 .lines()
                 .find_map(|line| line.strip_prefix("Failure message:"))
-                .map(|message| message.trim().trim_matches('"').to_string())
+                .map(|message| printable(message.trim().trim_matches('"')))
                 .unwrap_or_default();
             // "KernelWorkerStatus.RUNNING" in the 2.x CLI, "running" in older ones.
             let (state, detail) = match status.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
@@ -367,9 +402,9 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
                 "running" => ("running", "Running".to_string()),
                 "complete" => ("done", "Complete".to_string()),
                 "error" if failure.is_empty() => ("failed", "Error".to_string()),
-                "error" => ("failed", failure.chars().take(200).collect()),
+                "error" => ("failed", failure),
                 "cancel_requested" | "cancel_acknowledged" => ("failed", "Cancelled".to_string()),
-                _ => ("unknown", format!("Unexpected Kaggle status {status}")),
+                _ => ("unknown", format!("Unexpected Kaggle status {}", printable(status))),
             };
             // Kaggle gives no sign of life while a kernel runs, so activity is
             // when it was added, then when it finished. notified, not the
@@ -388,7 +423,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             if date == 0 {
                 return set(job, "unknown", "Unexpected reply from GitHub");
             }
-            job.detail = unescape_tsv(message).trim().chars().take(200).collect();
+            job.detail = printable(&unescape_tsv(message));
             mark_activity(job, date, now);
         }
         _ => {}
@@ -449,15 +484,16 @@ fn exit_code(path: &str) -> Option<i32> {
 /// not silence: without this, the first check after resume could call any
 /// job stalled whose log is older than the stall time.
 fn track_suspend(job: &mut Job, activity: i64, now: i64, asleep: i64) {
-    let slept = if job.suspend_seen < 0 { 0 } else { (asleep - job.suspend_seen).max(0) };
+    // Saturating: a jobs.json edited by hand can hold any number.
+    let slept = if job.suspend_seen < 0 { 0 } else { asleep.saturating_sub(job.suspend_seen).max(0) };
     job.suspend_seen = asleep;
     if activity == job.activity {
-        job.suspended += slept;
+        job.suspended = job.suspended.saturating_add(slept);
     } else {
         // The log was written some time since the last check, and only the
         // part of this check's sleep after that write can count. An earlier
         // time is a new write too: the clock may have been set back.
-        job.suspended = slept.min((now - activity).max(0));
+        job.suspended = slept.min(now.saturating_sub(activity).max(0));
     }
 }
 
@@ -493,7 +529,7 @@ pub fn evaluate_local(job: &mut Job, now: i64, asleep: i64) {
         // At least 1, as for ssh: 0 means no activity is known.
         let activity = mtime(&log).map_or(job.created, |time| time.max(1));
         track_suspend(job, activity, now, asleep);
-        mark_activity(job, activity, now - job.suspended);
+        mark_activity(job, activity, now.saturating_sub(job.suspended));
         return;
     }
     // The wrapper shell writes the exit code, so its absence means the job
@@ -748,7 +784,15 @@ mod tests {
         let dashes = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[dashes + 1], "-oProxyCommand=evil");
         // Nobody is there to type a password, and a dead host is given up on.
-        assert_eq!(args[..dashes], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=30"]);
+        let options = [
+            "BatchMode=yes",
+            "ConnectTimeout=30",
+            "ControlMaster=no",
+            "ControlPath=none",
+            "RemoteCommand=none",
+            "ClearAllForwardings=yes",
+        ];
+        assert_eq!(args[..dashes], options.map(|option| ["-o", option]).concat());
     }
 
     #[test]
@@ -1646,6 +1690,240 @@ mod tests {
         assert_eq!((job.state.as_str(), job.suspended), ("running", 900));
     }
 
+    /// Runs an ssh job's command with this as the user's ssh configuration.
+    /// Every host is reached through a program, so nothing leaves the machine.
+    /// None where ssh is not installed.
+    fn through_ssh(config: &str, more: &[&str]) -> Option<std::process::Output> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        fs::write(&file, config.replace("DIR", dir.path().to_str().unwrap())).unwrap();
+        let mut ssh = std::process::Command::new("ssh");
+        ssh.arg("-F").arg(&file).args(more).args(command(&self::ssh()).unwrap().args);
+        match ssh.stdin(std::process::Stdio::null()).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            output => Some(output.unwrap()),
+        }
+    }
+
+    /// A proxy that fails the way one through SSM does without a login.
+    const EXPIRED_PROXY: &str =
+        "ProxyCommand sh -c \"echo 'Your session has expired. Please reauthenticate.' >&2; exit 1\"\n";
+
+    #[test]
+    fn a_proxy_error_is_seen_when_the_user_shares_connections() {
+        let config = format!("{EXPIRED_PROXY}ControlMaster auto\nControlPath DIR/%C\nControlPersist 5\n");
+        let Some(output) = through_ssh(&config, &[]) else { return };
+        let mut job = ssh();
+        evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", "AWS session ended; run aws login"));
+        // Nor is a connection the user has open used, which could hang or die
+        // with it.
+        let settings = through_ssh(&config, &["-G"]).unwrap().stdout;
+        let settings = String::from_utf8(settings).unwrap();
+        assert!(settings.contains("controlmaster false\n"), "{settings}");
+        assert!(!settings.contains("controlpath"), "{settings}");
+    }
+
+    #[test]
+    fn a_remote_command_in_the_ssh_configuration_does_not_stop_the_check() {
+        // Often `tmux attach`, to land in a session at every login.
+        let config = format!("{EXPIRED_PROXY}RemoteCommand tmux attach\nRequestTTY yes\n");
+        let Some(output) = through_ssh(&config, &[]) else { return };
+        // As far as the proxy, not refused before it connects.
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("Your session has expired"), "{err}");
+    }
+
+    #[test]
+    fn a_check_opens_none_of_the_tunnels_in_the_ssh_configuration() {
+        // The user's own session holds the port. With ExitOnForwardFailure a
+        // second ssh gives up over it, and without, a check could take the
+        // port just before the user connects.
+        let config = "LocalForward 8888 localhost:8888\nExitOnForwardFailure yes\n";
+        let Some(output) = through_ssh(config, &["-G"]) else { return };
+        let settings = String::from_utf8(output.stdout).unwrap();
+        assert!(settings.contains("clearallforwardings yes\n"), "{settings}");
+    }
+
+    #[test]
+    fn an_expired_password_on_an_ssh_host_is_not_an_aws_login() {
+        for (err, detail) in [
+            (
+                "WARNING: Your password has expired.\nPassword change required but no TTY available.\n",
+                "Password change required but no TTY available.",
+            ),
+            (
+                "All sessions are logged.\nYour account has expired; please contact your system administrator.\n",
+                "Your account has expired; please contact your system administrator.",
+            ),
+            ("Certificate invalid: expired\nHost key verification failed.\n", "Host key verification failed."),
+        ] {
+            let mut job = ssh();
+            evaluate(&mut job, 255, b"", err.as_bytes(), 5000);
+            assert_eq!((job.state.as_str(), job.detail.as_str()), ("unknown", detail));
+        }
+        // What the AWS CLI says when it is the one that is signed out.
+        for err in [
+            "Your session has expired. Please reauthenticate using 'aws login'.",
+            "Error when retrieving token from sso: Token has expired and refresh failed",
+            "The SSO session associated with this profile has expired or is otherwise invalid.",
+            "An error occurred (ExpiredTokenException) when calling the StartSession operation: The security token \
+             included in the request is expired",
+            "An error occurred (RequestExpired) when calling the StartSession operation: Request has expired.",
+            "Credentials were refreshed, but the refreshed credentials are still expired.",
+        ] {
+            let mut job = ssh();
+            let err = format!("{err}\nConnection closed by UNKNOWN port 65535\n");
+            evaluate(&mut job, 255, b"", err.as_bytes(), 5000);
+            assert_eq!(job.detail, "AWS session ended; run aws login", "{err}");
+        }
+    }
+
+    #[test]
+    fn a_remote_log_may_start_with_a_dash() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("-run.log"), "step 9\n").unwrap();
+        // Relative to the login directory, so nothing comes before the dash.
+        let mut job = job("ssh", json!({"host": "box", "log": "-run.log"}));
+        let script = command(&job).unwrap().args.pop().unwrap();
+        let mut sh = std::process::Command::new("sh");
+        let output = sh.args(["-c", &script]).current_dir(dir.path()).output().unwrap();
+        evaluate(&mut job, output.status.code().unwrap(), &output.stdout, &output.stderr, now());
+        assert_eq!((job.state.as_str(), job.detail.as_str()), ("running", "step 9"));
+    }
+
+    #[test]
+    fn tabs_keep_the_columns_of_a_line_apart() {
+        assert_eq!(last_line(b"epoch\tloss\n12\t0.034\n"), "12 0.034");
+        assert_eq!(last_line(b"\t12\t0.034\t\n"), "12 0.034");
+    }
+
+    #[test]
+    fn a_line_of_control_characters_does_not_hide_the_one_before() {
+        // A script that rings the bell once it is done.
+        assert_eq!(last_line(b"saved the model\n\x07\n"), "saved the model");
+        assert_eq!(last_line(b"saved the model\n \x07 \x08\x1b\x7f\n"), "saved the model");
+        assert_eq!(last_line(b"\x07 saved the model \x07\n"), "saved the model");
+        assert_eq!(last_line(b"\x07\n"), "");
+    }
+
+    #[test]
+    fn text_from_a_service_is_one_short_line_without_control_characters() {
+        let long = "x".repeat(300);
+        let cut = "x".repeat(200);
+        let mut git = job("git", json!({"repo": "o/r", "branch": "b"}));
+        evaluate(&mut git, 0, b"2026-11-09T07:14:28Z\t\x1b[31mFix\x1b[0m the\x07 loader\x1b[2J\n", b"", now());
+        let mut kaggle = job("kaggle", json!({"kernel": "me/k", "cli": "kaggle"}));
+        evaluate(&mut kaggle, 0, b"k has status \"error\"\nFailure message: \"\x1b[31mout of\x07 memory\x1b[0m\"\n", b"", 1);
+        let mut odd = kaggle.clone();
+        evaluate(&mut odd, 0, format!("k has status \"\x1b[1m{long}\"\n").as_bytes(), b"", 1);
+        let mut ec2 = job_with_instance();
+        evaluate(&mut ec2, 0, br#"{"state":"stopped","reason":"User\u001b[31m initiated\n(spot)\u0007"}"#, b"", 1);
+        let mut wordy = job_with_instance();
+        evaluate(&mut wordy, 0, format!(r#"{{"state":"stopped","reason":"{long}"}}"#).as_bytes(), b"", 1);
+        assert_eq!(
+            [&git, &kaggle, &odd, &ec2, &wordy].map(|job| job.detail.as_str()),
+            [
+                "Fix the loader",
+                "out of memory",
+                &format!("Unexpected Kaggle status {cut}"),
+                "stopped: User initiated (spot)",
+                &format!("stopped: {cut}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn titles_links_and_short_escapes_are_dropped_from_a_line() {
+        for (text, line) in [
+            // A terminal title, ended either way.
+            ("\x1b]0;user@box: ~\x07step 9", "step 9"),
+            ("step 9\x1b]2;training\x1b\\", "step 9"),
+            ("\x1bktraining\x1b\\step 9", "step 9"),
+            // A link, as gcc, cargo, ls and gh print them.
+            ("see \x1b]8;;https://a.b/c?d=1\x1b\\the docs\x1b]8;;\x1b\\ now", "see the docs now"),
+            ("see \x1b]8;id=1;https://a.b/c\x07the docs\x1b]8;;\x07 now", "see the docs now"),
+            // Text for tmux or a graphics protocol, which ends only at ESC \.
+            ("\x1bPtmux;x\x07y\x1b\\step\x1b_Gf=100;AAAA\x1b\\ 9", "step 9"),
+            // Save and restore the cursor, keypad modes, up a line, reset.
+            ("\x1b7step\x1b8 \x1b=9\x1b> of\x1bM 10\x1bc", "step 9 of 10"),
+            // Any charset, for either set.
+            ("\x1b(0\x1b)Bstep\x1b*B\x1b%G 9\x1b#8", "step 9"),
+        ] {
+            assert_eq!(last_line(format!("step 8\n{text}\n").as_bytes()), line, "{text:?}");
+        }
+        // Nothing but a title: the line before says more.
+        assert_eq!(last_line(b"step 8\n\x1b]0;user@box\x07\n"), "step 8");
+    }
+
+    #[test]
+    fn an_escape_sequence_cut_short_takes_no_text_with_it() {
+        for (text, line) in [
+            // The log ends in the middle of one, as it is being written.
+            ("step 9\x1b", "step 9"),
+            ("step 9\x1b[", "step 9"),
+            ("step 9\x1b[38;5", "step 9"),
+            ("step 9\x1b(", "step 9"),
+            // Or it stops making sense.
+            ("\x1b[3é step 9", "é step 9"),
+            ("\x1b[1\x1b[32mstep 9", "step 9"),
+            ("\x1b(\x1b[mstep 9", "step 9"),
+            ("\x1b\x1b[mstep 9", "step 9"),
+            ("\x1bé step 9", "é step 9"),
+            // A title that never ends may have the line's text in it.
+            ("\x1b]0;step 9", "step 9"),
+            ("\x1b]0;step\x1b[32m 9", "step 9"),
+            ("\x1b]", "step 8"),
+        ] {
+            assert_eq!(last_line(format!("step 8\n{text}\n").as_bytes()), line, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_progress_bar_that_clears_itself_still_says_something() {
+        // tqdm with leave=False pads its line with spaces, others erase it.
+        let bar = "\r 50%|██  |\r100%|████|";
+        for clear in ["\r         \r", "\r\x1b[K", "\r\x1b[2K\r"] {
+            // As on a terminal, the line before the bar is the last one left.
+            assert_eq!(last_line(format!("saved\n{bar}{clear}").as_bytes()), "saved", "{clear:?}");
+            // With no other line, which is all of a long bar's log that is
+            // read, the bar beats nothing.
+            assert_eq!(last_line(format!("{bar}{clear}").as_bytes()), "100%|████|", "{clear:?}");
+        }
+    }
+
+    #[test]
+    fn a_stored_number_out_of_range_does_not_crash_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = alive(dir.path());
+        let now = 1_800_000_000;
+        // From a jobs.json edited by hand. With no log, the job is as old as
+        // its created says.
+        for extreme in [i64::MIN, -1, 0, i64::MAX] {
+            for (name, mut job) in [
+                ("suspended", Job { suspended: extreme, activity: 7, created: 7, ..job.clone() }),
+                ("suspended, then sleep", Job { suspended: extreme, suspend_seen: 5, ..job.clone() }),
+                ("suspend_seen", Job { suspend_seen: extreme, ..job.clone() }),
+                ("created", Job { created: extreme, suspend_seen: 5, ..job.clone() }),
+                ("activity", Job { activity: extreme, ..job.clone() }),
+                ("stall_minutes", Job { stall_minutes: extreme, ..job.clone() }),
+            ] {
+                let checked = std::panic::catch_unwind(move || {
+                    evaluate_local(&mut job, now, 900);
+                    job.state
+                });
+                assert!(checked.is_ok_and(|state| state == "running" || state == "stalled"), "{name}: {extreme}");
+            }
+        }
+        // A pid no process can have is no process.
+        for pid in [i64::MIN, -1, 0, i64::MAX] {
+            let mut job = job.clone();
+            job.spec.insert("pid".into(), json!(pid));
+            evaluate_local(&mut job, now, 900);
+            assert_eq!(job.state, "failed", "{pid}");
+        }
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
@@ -1709,8 +1987,10 @@ mod tests {
                 evaluate(&mut job, code, &out, &err, now);
                 prop_assert!(STATES.contains(&job.state.as_str()), "{}", job.state);
                 prop_assert_eq!(job.checked, now);
-                // A log can hold NULs, and notify-send cannot be given one.
-                prop_assert!(kind != "ssh" || !job.detail.contains('\0'), "{:?}", job.detail);
+                // A log can hold NULs, and notify-send cannot be given one. A
+                // commit subject may keep a tab.
+                prop_assert!(!job.detail.contains(|c: char| c.is_control() && c != '\t'), "{:?}", job.detail);
+                prop_assert!(job.detail.chars().count() <= 230, "{:?}", job.detail);
             }
 
             #[test]
@@ -1740,6 +2020,26 @@ mod tests {
                 let line = last_line(&text);
                 prop_assert!(line.chars().count() <= 200);
                 prop_assert!(!line.contains(['\n', '\r', '\0']), "{:?}", line);
+            }
+
+            #[test]
+            fn a_line_is_clean_and_cleaning_it_again_changes_nothing(
+                pieces in prop::collection::vec(
+                    prop_oneof![
+                        prop::sample::select(vec![
+                            "\x1b", "\x1b[", "\x1b]0;", "\x1b\\", "\x1bP", "\x07", "\t", "\r", "\n", "\0", "\u{9b}", " ",
+                            "31", ";", "m", "(", "B", "\\", "]", "k",
+                        ]).prop_map(String::from),
+                        "[ -~é]{0,60}",
+                        any::<String>(),
+                    ],
+                    0..30,
+                ),
+            ) {
+                let line = last_line(pieces.concat().as_bytes());
+                prop_assert!(!line.contains(char::is_control), "{:?}", line);
+                prop_assert_eq!(line.trim(), line.as_str());
+                prop_assert_eq!(last_line(line.as_bytes()), line);
             }
 
             #[test]
@@ -1791,6 +2091,21 @@ mod tests {
                         prop_assert_eq!(job.suspended, asleep - slept_before);
                     }
                 }
+            }
+
+            #[test]
+            fn any_stored_job_can_be_tracked(
+                (created, activity, stall_minutes) in (any::<i64>(), any::<i64>(), any::<i64>()),
+                (suspended, suspend_seen) in (any::<i64>(), any::<i64>()),
+                same in any::<bool>(),
+                (now, asleep) in (any::<i64>(), any::<i64>()),
+            ) {
+                let created = if same { activity } else { created };
+                let mut job =
+                    Job { created, stall_minutes, activity, suspended, suspend_seen, ..alive(Path::new("/nonexistent")) };
+                evaluate_local(&mut job, now, asleep);
+                prop_assert!(["running", "stalled"].contains(&job.state.as_str()), "{}", job.state);
+                prop_assert_eq!((job.activity, job.checked, job.suspend_seen), (created, now, asleep));
             }
 
             #[test]
