@@ -370,7 +370,13 @@ pub fn start(
         // that the environment already has would change it for the command.
         // The trap lets this shell outlive such a signal, to write the code
         // once the command has ended; the command does not inherit it.
-        .args(["-c", r#"trap : TERM INT HUP QUIT; (shift 2; "$@") >"$1" 2>&1 </dev/null; echo $? >"$2""#])
+        // The log and exit files are private, but the command gets back the
+        // umask it was started with, so its own files are as it expects.
+        .args([
+            "-c",
+            r#"trap : TERM INT HUP QUIT; set -- "$(umask)" "$@"; umask 077
+(umask "$1"; shift 3; "$@") >"$2" 2>&1 </dev/null; echo $? >"$3""#,
+        ])
         .arg("deadbeat-run")
         .arg(&log)
         .arg(&exit)
@@ -383,7 +389,6 @@ pub fn start(
     unsafe {
         shell.pre_exec(|| {
             libc::setsid();
-            libc::umask(0o077);
             Ok(())
         });
     }

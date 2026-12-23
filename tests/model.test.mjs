@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs"
 import vm from "node:vm"
 
 const source = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(".pragma library", "")
-const inner = vm.runInNewContext(source + "; ({ parseJobs, summary, sorted, finishedIds, ago, followCommand, parseAws, remotePath })")
+const inner = vm.runInNewContext(source + "; ({ parseJobs, summary, sorted, finishedIds, ago, followCommand, parseAws, remotePath, backend, installCommand })")
 // Values from another context fail strict deep equality, so copy them out.
 const plain = (value) => (value === null || value === undefined ? value : JSON.parse(JSON.stringify(value)))
 const Model = Object.fromEntries(Object.entries(inner).map(([name, fn]) => [name, (...args) => plain(fn(...args))]))
@@ -92,4 +92,26 @@ test("clear finished includes hidden rows and preserves active or uncertain jobs
   assert.deepEqual(Model.finishedIds(jobs), [...Array.from({ length: 15 }, (_, i) => String(i)), "done", "ended"])
   assert.equal(jobs.length, 20)
   assert.deepEqual(Model.finishedIds([]), [])
+})
+
+test("only a backend from this release or later is good enough", () => {
+  for (const good of ["deadbeat 0.4.1\n", "deadbeat 0.4.10\n", "deadbeat 0.5.0\n", "deadbeat 0.10.0", "deadbeat 1.0.0\n"])
+    assert.equal(Model.backend(good), "ok", good)
+  for (const old of ["deadbeat 0.4.0\n", "deadbeat 0.3.9\n", "deadbeat 0.0.99\n"])
+    assert.equal(Model.backend(old), "old", old)
+  for (const none of ["", undefined, "deadbeat", "0.4.1", "deadbeat 0.4.1-rc1\n", "sh: deadbeat: not found\n"])
+    assert.equal(Model.backend(none), "missing", String(none))
+})
+
+test("the version and the pinned install steps agree everywhere", () => {
+  const read = (path) => readFileSync(new URL("../" + path, import.meta.url), "utf8")
+  const { version } = JSON.parse(read("manifest.json"))
+  assert.match(read("Cargo.toml"), new RegExp(`^version = "${version}"$`, "m"))
+  assert.match(read("Cargo.lock"), new RegExp(`name = "deadbeat"\nversion = "${version}"`))
+  assert.match(read("pkgbuild/PKGBUILD"), new RegExp(`^pkgver=${version}$`, "m"))
+  assert.equal(Model.backend(`deadbeat ${version}\n`), "ok")
+  const steps = Model.installCommand()
+  assert.ok(steps.includes(`--branch v${version} `), steps)
+  assert.ok(read("README.md").includes(steps), "README has other install steps")
+  assert.doesNotMatch(read("Panel.qml") + read("README.md"), /yay/)
 })

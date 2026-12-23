@@ -805,6 +805,35 @@ fn a_check_that_cannot_be_saved_fails() {
 }
 
 #[test]
+fn a_command_keeps_the_umask_it_was_started_with() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    for (umask, mode) in [("022", 0o644), ("002", 0o664), ("077", 0o600)] {
+        let made = dir.path().join(umask);
+        let output = Command::new("sh")
+            .args(["-c", r#"umask "$1"; shift; exec "$@""#, "sh", umask, env!("CARGO_BIN_EXE_deadbeat")])
+            .args(["run", "--json", "--", "touch"])
+            .arg(&made)
+            .env("DEADBEAT_STATE_DIR", dir.path().join("state"))
+            .output()
+            .unwrap();
+        let job: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let exit = job["spec"]["exit"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(exit).is_ok_and(|code| code == "0\n") {
+            assert!(Instant::now() < deadline, "no exit code");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_of(&made), mode, "umask {umask}");
+        // Deadbeat's own files stay private whatever the umask.
+        for file in [exit, job["spec"]["log"].as_str().unwrap()] {
+            assert_eq!(mode_of(Path::new(file)), 0o600, "umask {umask}: {file}");
+        }
+    }
+}
+
+#[test]
 fn run_says_where_to_look() {
     let sandbox = Sandbox::new();
     let (code, text, err) = finish(&mut sandbox.command(&["run", "--name", "greet", "--stall", "3", "--", "true"]));

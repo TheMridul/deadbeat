@@ -25,7 +25,11 @@ Panel {
   readonly property int maxRows: 10
 
   property var jobs: []
-  property bool installed: true
+  // "ok", "old" or "missing"; empty until the first look. Nothing is shown or
+  // run through a backend that is not known to be new enough.
+  property string backend: ""
+  readonly property bool installed: backend === "ok"
+  readonly property bool needsInstall: backend === "old" || backend === "missing"
   property var aws: null
   property int now: 0
   property int selected: 0
@@ -37,12 +41,12 @@ Panel {
   property string pendingName: ""
 
   readonly property var rows: Model.sorted(jobs.filter(function(job) {
-    return root.pendingIds.indexOf(job.id) < 0 && root.removalQueue.indexOf(job.id) < 0
+    return root.installed && root.pendingIds.indexOf(job.id) < 0 && root.removalQueue.indexOf(job.id) < 0
   }))
   readonly property var summary: Model.summary(rows)
   readonly property var finishedIds: Model.finishedIds(rows)
   readonly property bool checking: checkProc.running
-  readonly property bool shown: !hideWhenIdle || jobs.length > 0 || !installed
+  readonly property bool shown: !hideWhenIdle || jobs.length > 0 || needsInstall
 
   onRowsChanged: selected = Math.max(0, Math.min(selected, Math.min(rows.length, maxRows) - 1))
 
@@ -63,7 +67,8 @@ Panel {
   }
 
   function statusText() {
-    if (!installed) return strings.t("status.notInstalled")
+    if (backend === "old") return strings.t("status.outdated")
+    if (backend === "missing") return strings.t("status.notInstalled")
     var parts = []
     var keys = ["stalled", "failed", "running"]
     for (var i = 0; i < keys.length; i++) {
@@ -130,7 +135,7 @@ Panel {
   }
 
   function removeNext() {
-    if (removeProc.running || removalQueue.length === 0) return
+    if (!installed || removeProc.running || removalQueue.length === 0) return
     removeProc.command = ["deadbeat", "remove", removalQueue[0]]
     removeProc.running = true
   }
@@ -172,8 +177,8 @@ Panel {
 
   Process {
     id: installedProc
-    command: ["sh", "-c", "command -v deadbeat >/dev/null"]
-    onExited: function(code) { root.installed = code === 0 }
+    command: ["sh", "-c", "deadbeat version"]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.backend = Model.backend(text) }
   }
 
   Process {
@@ -349,14 +354,14 @@ Panel {
           }
         }
 
-        // ---------- Not installed ----------
+        // ---------- Not installed, or too old ----------
         Column {
           width: parent.width
-          visible: !root.installed
+          visible: root.needsInstall
           spacing: Style.space(6)
 
-          Label { width: parent.width; wrapMode: Text.Wrap; text: strings.t("install") }
-          Label { width: parent.width; text: "yay -S deadbeat"; color: Commons.Color.accent }
+          Label { width: parent.width; wrapMode: Text.Wrap; text: strings.t(root.backend === "old" ? "update" : "install") }
+          Label { width: parent.width; wrapMode: Text.Wrap; text: Model.installCommand(); color: Commons.Color.accent }
         }
 
         // ---------- Nothing to watch ----------
