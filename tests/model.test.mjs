@@ -1,7 +1,10 @@
 // Tests the plugin's pure helpers. Run with: node --test tests/
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { spawn, spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 import vm from "node:vm"
 
 const source = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(".pragma library", "")
@@ -115,3 +118,43 @@ test("the version and the pinned install steps agree everywhere", () => {
   assert.ok(read("README.md").includes(steps), "README has other install steps")
   assert.doesNotMatch(read("Panel.qml") + read("README.md"), /yay/)
 })
+
+// Runs a command as sshd does for a user whose login shell is `shell`, and
+// resolves to the first text it prints. tail -f never ends, so then it is killed.
+const firstOutput = (shell, command, home) => new Promise((resolve, reject) => {
+  const child = spawn(shell, ["-c", command], {
+    cwd: home, env: { HOME: home, PATH: process.env.PATH }, detached: true, stdio: ["ignore", "pipe", "pipe"]
+  })
+  let complaint = ""
+  child.stderr.on("data", (data) => complaint += data)
+  child.stdout.once("data", (data) => {
+    process.kill(-child.pid, "SIGKILL")
+    resolve(String(data))
+  })
+  child.once("error", reject)
+  child.once("close", (code) => reject(new Error(`${shell} exited with ${code}: ${complaint}`)))
+})
+
+for (const shell of ["sh", "fish"]) {
+  const missing = spawnSync(shell, ["-c", "true"]).error ? `${shell} is not installed` : false
+  test(`an ssh log is followed when the login shell is ${shell}`, { skip: missing }, async () => {
+    const home = mkdtempSync(join(tmpdir(), "deadbeat-"))
+    try {
+      const names = ["run.log", "a b.log", "it's.log", 'say "hi".log', "back\\slash.log", "two\\\\.log", "\\'.log",
+        "end\\", "$HOME `id` $(id).log", "*.log", "a;b&c|d.log", "नमस्ते.log", "~/deep/x.log", "~/it's \\'.log",
+        "~/~/x.log", home + "/full path.log"]
+      for (const log of names) {
+        const path = log.startsWith("/") ? log : join(home, log.replace(/^~\//, ""))
+        mkdirSync(dirname(path), { recursive: true })
+        writeFileSync(path, `this is ${log}\n`)
+        const [job] = Model.parseJobs(file([{ id: "a", kind: "ssh", spec: { host: "box", log } }]))
+        const command = Model.followCommand(job)
+        assert.deepEqual(command.slice(0, 4), ["xdg-terminal-exec", "ssh", "-t", "box"])
+        assert.equal(command.length, 5)
+        assert.equal(await firstOutput(shell, command[4], home), `this is ${log}\n`, log)
+      }
+    } finally {
+      rmSync(home, { recursive: true })
+    }
+  })
+}
