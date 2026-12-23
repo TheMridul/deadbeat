@@ -79,10 +79,11 @@ pub fn last_line(text: &[u8]) -> String {
     String::new()
 }
 
-/// Text fit for a detail: no escape sequences or control characters but tabs,
-/// and at most 200 characters.
+/// Text fit for a detail, whoever wrote it: on one line, with no escape
+/// sequences or control characters but tabs, and at most 200 characters.
 fn printable(text: &str) -> String {
-    let text: String = strip_ansi(text).chars().filter(|ch| *ch == '\t' || !ch.is_control()).collect();
+    let text = strip_ansi(text).replace(['\n', '\r'], " ");
+    let text: String = text.chars().filter(|ch| *ch == '\t' || !ch.is_control()).collect();
     let short: String = text.trim().chars().take(200).collect();
     short.trim_end().into()
 }
@@ -361,7 +362,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
         }
         "ec2" => {
             let reply: Value = serde_json::from_slice(out).unwrap_or(Value::Null);
-            let field = |key: &str| reply.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+            let field = |key: &str| printable(reply.get(key).and_then(Value::as_str).unwrap_or(""));
             let state = field("state");
             if state.is_empty() {
                 return set(job, "unknown", "Unexpected reply from AWS");
@@ -385,7 +386,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             let failure = text
                 .lines()
                 .find_map(|line| line.strip_prefix("Failure message:"))
-                .map(|message| message.trim().trim_matches('"').to_string())
+                .map(|message| printable(message.trim().trim_matches('"')))
                 .unwrap_or_default();
             // "KernelWorkerStatus.RUNNING" in the 2.x CLI, "running" in older ones.
             let (state, detail) = match status.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
@@ -393,9 +394,9 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
                 "running" => ("running", "Running".to_string()),
                 "complete" => ("done", "Complete".to_string()),
                 "error" if failure.is_empty() => ("failed", "Error".to_string()),
-                "error" => ("failed", failure.chars().take(200).collect()),
+                "error" => ("failed", failure),
                 "cancel_requested" | "cancel_acknowledged" => ("failed", "Cancelled".to_string()),
-                _ => ("unknown", format!("Unexpected Kaggle status {status}")),
+                _ => ("unknown", format!("Unexpected Kaggle status {}", printable(status))),
             };
             // Kaggle gives no sign of life while a kernel runs, so activity is
             // when it was added, then when it finished. notified, not the
@@ -414,7 +415,7 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             if date == 0 {
                 return set(job, "unknown", "Unexpected reply from GitHub");
             }
-            job.detail = unescape_tsv(message).trim().chars().take(200).collect();
+            job.detail = printable(&unescape_tsv(message));
             mark_activity(job, date, now);
         }
         _ => {}
