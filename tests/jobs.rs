@@ -602,6 +602,23 @@ fn a_job_whose_log_is_deleted_is_still_followed_to_its_end() {
 }
 
 #[test]
+fn a_log_that_is_deleted_does_not_make_its_job_stall_early() {
+    let machine = Machine::new();
+    let train = machine.start("train");
+    machine.clock.pass(5 * HOUR);
+    train.says("epoch 40");
+    assert_eq!(machine.check(), NOTHING);
+
+    // Someone tidies up, or logrotate renames it. The job wrote a minute ago.
+    machine.clock.pass(MINUTE);
+    fs::remove_file(train.job.text("log")).unwrap();
+    assert_eq!(machine.check(), NOTHING);
+    assert_eq!(train.state(), "running");
+    machine.clock.pass(19 * MINUTE + 1);
+    assert_eq!(machine.check(), ["train stalled"]);
+}
+
+#[test]
 fn a_log_that_is_copied_and_emptied_goes_on() {
     let machine = Machine::new();
     let train = machine.start("train");
