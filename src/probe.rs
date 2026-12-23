@@ -2106,7 +2106,7 @@ mod tests {
                     Job { created, stall_minutes, activity, suspended, suspend_seen, ..alive(Path::new("/nonexistent")) };
                 evaluate_local(&mut job, now, asleep);
                 prop_assert!(["running", "stalled"].contains(&job.state.as_str()), "{}", job.state);
-                prop_assert_eq!((job.activity, job.checked, job.suspend_seen), (created, now, asleep));
+                prop_assert_eq!((job.activity, job.checked, job.suspend_seen), (created.max(activity), now, asleep));
             }
 
             #[test]
