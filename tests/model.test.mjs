@@ -141,7 +141,7 @@ for (const shell of ["sh", "fish"]) {
     const home = mkdtempSync(join(tmpdir(), "deadbeat-"))
     try {
       const names = ["run.log", "a b.log", "it's.log", 'say "hi".log', "back\\slash.log", "two\\\\.log", "\\'.log",
-        "end\\", "$HOME `id` $(id).log", "*.log", "a;b&c|d.log", "नमस्ते.log", "~/deep/x.log", "~/it's \\'.log",
+        "end\\", "$HOME `id` $(id).log", "*.log", "a;b&c|d.log", "नमस्ते.log", "-n.log", "~/deep/x.log", "~/it's \\'.log",
         "~/~/x.log", home + "/full path.log"]
       for (const log of names) {
         const path = log.startsWith("/") ? log : join(home, log.replace(/^~\//, ""))
