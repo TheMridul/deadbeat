@@ -123,7 +123,11 @@ pub fn error_text(err: &[u8], code: i32, aws: bool) -> String {
     }
     // Hosts behind SSM and every aws call fail this way once `aws login` has
     // run out; say what to do rather than echo the CLI's noise.
-    if text.to_lowercase().contains("expired") || text.contains("aws login") || text.contains("ExpiredToken") {
+    // sshd says "expired" too, of a password, an account or a certificate.
+    let session_expired = text.to_lowercase().lines().any(|line| {
+        line.contains("expired") && ["token", "session", "request", "credential"].iter().any(|word| line.contains(word))
+    });
+    if session_expired || text.contains("aws login") {
         return "AWS session ended; run aws login".into();
     }
     if text.contains("Unable to locate credentials") {
