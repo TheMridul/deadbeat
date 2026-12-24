@@ -46,6 +46,9 @@ pub struct Job {
     /// the state whose notification notify-send failed to show, tried again
     /// at each check while the job stays in that state
     pub unsent: String,
+    /// kaggle jobs: the output has yet to be fetched, set when the kernel ends
+    /// and cleared when the job that fetches it is saved
+    pub download_pending: bool,
 }
 
 impl Default for Job {
@@ -65,6 +68,7 @@ impl Default for Job {
             suspend_seen: -1,
             notified: String::new(),
             unsent: String::new(),
+            download_pending: false,
         }
     }
 }
@@ -161,21 +165,34 @@ impl Store {
             .map_err(|e| format!("cannot protect {}: {e}", self.log_dir().display()))?;
         fs::set_permissions(&self.dir, Permissions::from_mode(0o700))
             .map_err(|e| format!("cannot protect {}: {e}", self.dir.display()))?;
-        let lock_path = self.dir.join("jobs.lock");
+        let _lock = self.lock("jobs.lock")?;
+        let mut jobs = self.read()?;
+        let result = change(&mut jobs);
+        self.save(&jobs)?;
+        Ok(result)
+    }
+
+    /// Keeps other checks from starting downloads until the file is dropped.
+    /// Not the lock `update` takes, so it can be held across one; take it
+    /// first, never inside an update.
+    pub fn lock_downloads(&self) -> Result<File, String> {
+        self.lock("downloads.lock")
+    }
+
+    /// Holds a lock file in the state directory, which must exist.
+    fn lock(&self, name: &str) -> Result<File, String> {
+        let path = self.dir.join(name);
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-        fs::set_permissions(&lock_path, Permissions::from_mode(0o600))
-            .map_err(|e| format!("cannot protect {}: {e}", lock_path.display()))?;
-        acquire(&lock, &lock_path, self.patience)?;
-        let mut jobs = self.read()?;
-        let result = change(&mut jobs);
-        self.save(&jobs)?;
-        Ok(result)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot protect {}: {e}", path.display()))?;
+        acquire(&lock, &path, self.patience)?;
+        Ok(lock)
     }
 
     fn save(&self, jobs: &[Job]) -> Result<(), String> {
@@ -664,15 +681,16 @@ mod tests {
             (
                 any::<[String; 7]>(),
                 any::<[i64; 6]>(),
+                any::<bool>(),
                 prop::collection::btree_map(any::<String>(), value(), 0..5),
             )
-                .prop_map(|(texts, numbers, spec)| {
+                .prop_map(|(texts, numbers, download_pending, spec)| {
                     let [id, name, kind, state, detail, notified, unsent] = texts;
                     let [created, stall_minutes, activity, checked, suspended, suspend_seen] = numbers;
                     let spec = spec.into_iter().collect();
                     Job {
                         id, name, kind, spec, created, stall_minutes, state, detail, activity, checked, suspended,
-                        suspend_seen, notified, unsent,
+                        suspend_seen, notified, unsent, download_pending,
                     }
                 })
         }

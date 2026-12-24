@@ -230,12 +230,17 @@ pub fn merge(stored: &mut [Job], results: &[Job], now: i64) -> Alerts {
         if ALERTS.contains(&job.state.as_str()) && job.notified != job.state {
             job.notified = job.state.clone();
             job.unsent.clear();
+            // Saved with the claim, so nothing that goes wrong after it, a
+            // crash included, loses the download.
+            job.download_pending = output_download(job).is_some();
             alerts.new.push(job.clone());
         } else if job.state == "running" {
             // Back to running, so the next stall gets its own notification,
-            // and an unsent one about the last is stale.
+            // and an unsent one about the last is stale. So is a download
+            // of a run that has been replaced.
             job.notified.clear();
             job.unsent.clear();
+            job.download_pending = false;
         } else if !job.unsent.is_empty() && job.unsent == job.state {
             job.unsent.clear();
             alerts.retry.push(job.clone());
@@ -254,17 +259,34 @@ pub fn record(store: &Store, results: &[Job], clock: &impl Clock) -> Result<(), 
     if !unsent.is_empty() {
         store.update(|stored| mark_unsent(stored, &unsent))?;
     }
-    // Only for a new ending: a retried notification must not fetch twice.
-    for job in &alerts.new {
-        if let Some((name, command, dir)) = output_download(job) {
-            // A job of its own, so a slow or failed download is watched and
-            // announced like anything else.
-            let started = std::fs::create_dir_all(&dir)
-                .map_err(|e| format!("cannot create {dir}: {e}"))
-                .and_then(|()| crate::cli::start(store, &name, &command, Path::new(&dir), 60, clock));
-            if let Err(message) = started {
-                complain(&format!("cannot fetch the output of {}: {message}", job.name));
-            }
+    start_downloads(store, clock)
+}
+
+/// Starts a job for each output that has yet to be fetched. One that cannot
+/// start stays pending, and the next check tries it again.
+fn start_downloads(store: &Store, clock: &impl Clock) -> Result<(), String> {
+    let pending = |job: &Job| job.download_pending && output_download(job).is_some();
+    if !store.read()?.iter().any(pending) {
+        return Ok(());
+    }
+    // One check at a time, reading the jobs again once it is its turn, so
+    // checks that overlap never both start the same download.
+    let _lock = store.lock_downloads()?;
+    for job in store.read()?.iter().filter(|job| pending(job)) {
+        let Some((name, command, dir)) = output_download(job) else { continue };
+        // A job of its own, so a slow or failed download is watched and
+        // announced like anything else. It is saved and no longer pending in
+        // one step, so a crash leaves it either to be started or watched.
+        let started = std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {dir}: {e}")).and_then(|()| {
+            crate::cli::start_and_save(store, &name, &command, Path::new(&dir), 60, clock, |jobs, download| {
+                let source = jobs.iter_mut().find(|source| source.id == job.id && source.download_pending);
+                source.ok_or("the job was removed or runs again")?.download_pending = false;
+                jobs.push(download);
+                Ok(())
+            })
+        });
+        if let Err(message) = started {
+            complain(&format!("cannot fetch the output of {}: {message}", job.name));
         }
     }
     Ok(())
@@ -478,6 +500,53 @@ mod tests {
         job.state = "done".into();
         job.spec.remove("output");
         assert!(output_download(&job).is_none());
+    }
+
+    #[test]
+    fn an_output_is_pending_from_the_end_of_a_run_until_the_next_run() {
+        let spec = serde_json::json!({"kernel": "me/train", "cli": "/v/kaggle", "output": "/out"});
+        let running = with_spec(job("a", "kaggle", "running"), &spec);
+        let mut jobs = vec![running.clone(), job("b", "kaggle", "running"), job("c", "ssh", "running")];
+        let results: Vec<Job> = jobs.iter().map(|job| Job { state: "done".into(), ..job.clone() }).collect();
+        merge(&mut jobs, &results);
+        // Not without --output, nor for another kind of job.
+        assert_eq!(jobs.iter().map(|job| job.download_pending).collect::<Vec<_>>(), [true, false, false]);
+        // A failed check in between does not lose it; a new run replaces it.
+        merge(&mut jobs, &[Job { state: "unknown".into(), ..running.clone() }]);
+        assert!(jobs[0].download_pending);
+        merge(&mut jobs, std::slice::from_ref(&running));
+        assert!(!jobs[0].download_pending);
+        // Once started, the same ending does not ask for it again.
+        merge(&mut jobs, &results);
+        jobs[0].download_pending = false;
+        merge(&mut jobs, &results);
+        assert!(!jobs[0].download_pending);
+    }
+
+    /// A clock that removes every job when it is read, which is after the
+    /// download has started and before it is saved.
+    struct Removes<'a>(&'a Store);
+
+    impl Clock for Removes<'_> {
+        fn now(&self) -> i64 {
+            self.0.update(Vec::clear).unwrap();
+            5000
+        }
+
+        fn asleep(&self) -> i64 {
+            0
+        }
+    }
+
+    #[test]
+    fn a_download_whose_job_is_removed_as_it_starts_is_not_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state"));
+        let spec = serde_json::json!({"kernel": "me/train", "cli": "true", "output": dir.path().join("out")});
+        let done = Job { download_pending: true, ..with_spec(job("a", "kaggle", "done"), &spec) };
+        store.update(|jobs| jobs.push(done)).unwrap();
+        start_downloads(&store, &Removes(&store)).unwrap();
+        assert_eq!(store.read().unwrap(), []);
     }
 
     #[test]

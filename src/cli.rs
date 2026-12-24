@@ -394,6 +394,23 @@ pub fn start(
     stall: i64,
     clock: &impl Clock,
 ) -> Result<Job, String> {
+    start_and_save(store, name, command, cwd, stall, clock, |jobs, job| {
+        jobs.push(job);
+        Ok(())
+    })
+}
+
+/// As `start`, but `save` adds the job to the stored ones, under the lock. If
+/// it refuses, the command is stopped.
+pub(crate) fn start_and_save(
+    store: &Store,
+    name: &str,
+    command: &[String],
+    cwd: &Path,
+    stall: i64,
+    clock: &impl Clock,
+    save: impl FnOnce(&mut Vec<Job>, Job) -> Result<(), String>,
+) -> Result<Job, String> {
     // Also creates the directories.
     let id = store.update(|jobs| unused_id(jobs, &store.log_dir(), store::new_id))?;
     // Absolute, because the shell that writes them runs in `cwd`.
@@ -477,7 +494,7 @@ pub fn start(
         suspend_seen: clock.asleep(),
         ..Job::default()
     };
-    if let Err(message) = store.update(|jobs| jobs.push(job.clone())) {
+    if let Err(message) = store.update(|jobs| save(jobs, job.clone())).and_then(|saved| saved) {
         // Unwatched, nobody would hear about it; stop it rather than leave it.
         // SAFETY: kill has no memory effects; -pid is the job's own session,
         // and nothing else can have that pid before the child is waited for.
