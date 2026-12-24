@@ -1152,10 +1152,87 @@ fn output_with_nowhere_to_go_is_reported_and_holds_up_nothing_else() {
     assert_eq!(machine.new_notifications(), expected);
     assert_eq!(states_and_details(&machine, ["kernel", "export"]), ["done: Complete", "done: "]);
 
-    // No download is left behind, and the next check has nothing to say.
+    // No download is left behind. The next check tries again, and announces
+    // nothing twice.
     assert_eq!(machine.store.read().unwrap().len(), 2);
-    assert_eq!(check_and_listen(&mut machine.command(&["check"])), "");
+    let said = check_and_listen(&mut machine.command(&["check"]));
+    assert!(said.contains("deadbeat: cannot fetch the output of kernel: "), "{said}");
+    assert_eq!(machine.new_notifications(), NOTHING);
+}
+
+/// A kernel that has completed and been announced, but whose output could not
+/// be fetched because a file is where its directory has to be.
+fn watch_kernel_with_output_blocked(machine: &Machine) {
+    machine.set_reply("taken", "mine");
+    let output = machine.reply("taken").join("out");
+    watch_finished_kernel(machine, machine.dir.path().join("state").as_os_str(), Some(output.to_str().unwrap()));
+    assert_eq!(machine.deadbeat_check(), [notification("normal", "kernel is done", "Complete")]);
+    assert_eq!(names(machine), ["kernel"]);
+}
+
+fn names(machine: &Machine) -> Vec<String> {
+    machine.store.read().unwrap().into_iter().map(|job| job.name).collect()
+}
+
+#[test]
+fn output_that_could_not_be_fetched_is_fetched_once_it_can_be() {
+    let machine = Machine::new();
+    watch_kernel_with_output_blocked(&machine);
+    fs::remove_file(machine.reply("taken")).unwrap();
+
+    // While Kaggle cannot be reached a download would only fail, so it waits.
+    fs::rename(machine.reply("kaggle"), machine.reply("offline")).unwrap();
     assert_eq!(machine.deadbeat_check(), NOTHING);
+    assert_eq!((machine.state("kernel").as_str(), names(&machine).len()), ("unknown", 1));
+
+    fs::rename(machine.reply("offline"), machine.reply("kaggle")).unwrap();
+    assert_eq!(machine.deadbeat_check(), NOTHING);
+    let download = Worker { machine: &machine, job: machine.job("kernel output"), orders: None };
+    download.wait_for_end();
+    assert_eq!(machine.deadbeat_check().len(), 1);
+    assert_eq!(machine.deadbeat_check(), NOTHING);
+    assert_eq!(names(&machine), ["kernel", "kernel output"]);
+
+    // Nor does removing the finished download bring it back.
+    machine.deadbeat(&["remove", &download.job.id, "--json"]);
+    assert_eq!(machine.deadbeat_check(), NOTHING);
+    assert_eq!(names(&machine), ["kernel"]);
+}
+
+#[test]
+fn a_check_killed_before_the_download_starts_leaves_it_to_the_next() {
+    let machine = Machine::new();
+    let output = machine.dir.path().join("out");
+    watch_finished_kernel(&machine, machine.dir.path().join("state").as_os_str(), Some(output.to_str().unwrap()));
+    // Showing the notification comes between saving the ending and the download.
+    let notifier = machine.dir.path().join("bin/notify-send");
+    let working = machine.dir.path().join("bin/notify-send.working");
+    fs::rename(&notifier, &working).unwrap();
+    let killer = r#"printf '#!/bin/sh\nkill -KILL $PPID\n' >"$0" && chmod +x "$0""#;
+    assert!(Command::new("sh").args(["-c", killer]).arg(&notifier).status().unwrap().success());
+    assert!(!machine.command(&["check"]).stdout(Stdio::null()).status().unwrap().success());
+    assert_eq!((machine.job("kernel").notified.as_str(), names(&machine).len()), ("done", 1));
+
+    fs::rename(&working, &notifier).unwrap();
+    machine.deadbeat_check();
+    assert_eq!(names(&machine), ["kernel", "kernel output"]);
+}
+
+#[test]
+fn checks_that_overlap_retry_a_download_only_once() {
+    let machine = Machine::new();
+    watch_kernel_with_output_blocked(&machine);
+    fs::remove_file(machine.reply("taken")).unwrap();
+
+    let checks: Vec<Child> = (0..8).map(|_| machine.command(&["check"]).stdout(Stdio::null()).spawn().unwrap()).collect();
+    for mut check in checks {
+        assert!(check.wait().unwrap().success());
+    }
+    assert_eq!(names(&machine), ["kernel", "kernel output"]);
+    // Every command that starts makes a log, also one that is then stopped.
+    let logs = fs::read_dir(machine.store.log_dir()).unwrap();
+    let logs = logs.filter(|file| file.as_ref().unwrap().path().extension() == Some(OsStr::new("log")));
+    assert_eq!(logs.count(), 1);
 }
 
 #[test]
@@ -1167,8 +1244,12 @@ fn a_download_that_cannot_start_is_reported_and_not_watched() {
     let output = machine.dir.path().join("out");
     watch_finished_kernel(&machine, state.as_os_str(), Some(output.to_str().unwrap()));
 
-    let said = check_and_listen(machine.command(&["check"]).env("DEADBEAT_STATE_DIR", &state));
-    assert!(said.contains("deadbeat: cannot fetch the output of kernel: ") && said.contains(" is not UTF-8"), "{said}");
+    // Each check tries again.
+    for _ in 0..2 {
+        let said = check_and_listen(machine.command(&["check"]).env("DEADBEAT_STATE_DIR", &state));
+        let expected = "deadbeat: cannot fetch the output of kernel: ";
+        assert!(said.contains(expected) && said.contains(" is not UTF-8"), "{said}");
+    }
     assert_eq!(machine.new_notifications(), [notification("normal", "kernel is done", "Complete")]);
     let jobs = Store::new(&state).read().unwrap();
     assert_eq!(jobs.iter().map(|job| job.name.as_str()).collect::<Vec<_>>(), ["kernel"]);
