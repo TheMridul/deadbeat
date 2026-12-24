@@ -333,35 +333,94 @@ pub fn report_damage(store: &Store, message: &str) {
 
 /// Starts a job for each output that has yet to be fetched. One that cannot
 /// start stays pending, and the next check tries it again.
+///
+/// Each download is claimed in jobs.json before its command may run, so a
+/// check that dies part way leaves a record of it. The next check adopts the
+/// download if it started, and starts it again if it never did.
 fn start_downloads(store: &Store, results: &[Job], clock: &impl Clock) -> Result<(), String> {
     // While Kaggle cannot be reached a download would only fail, so it waits
     // for a check that worked.
     let reached = |job: &Job| results.iter().any(|result| result.id == job.id && result.state == job.state);
-    let pending = |job: &Job| job.download_pending && output_download(job).is_some() && reached(job);
-    if !store.read()?.iter().any(pending) {
+    let pending = |job: &Job| {
+        job.download_pending && job.download_claim.is_none() && output_download(job).is_some() && reached(job)
+    };
+    if !store.read()?.iter().any(|job| pending(job) || job.download_claim.is_some()) {
         return Ok(());
     }
     // One check at a time, reading the jobs again once it is its turn, so
     // checks that overlap never both start the same download.
     let _lock = store.lock_downloads()?;
+    for job in store.read()?.iter().filter(|job| job.download_claim.is_some()) {
+        let Some(download) = job.download_claim.as_deref() else { continue };
+        let started = has_started(download);
+        store.update(|jobs| {
+            let claimed = |source: &Job| source.id == job.id && source.download_claim.as_deref() == Some(download);
+            let Some(source) = jobs.iter_mut().find(|source| claimed(source)) else { return };
+            source.download_claim = None;
+            if started {
+                source.download_pending = false;
+                jobs.push(download.clone());
+            }
+        })?;
+    }
     for job in store.read()?.iter().filter(|job| pending(job)) {
         let Some((name, command, dir)) = output_download(job) else { continue };
+        let claim = |jobs: &mut Vec<Job>, download: &Job| {
+            let source = jobs.iter_mut().find(|source| source.id == job.id && source.download_pending);
+            let source = source.ok_or("the job was removed or runs again")?;
+            if source.download_claim.is_some() {
+                return Err("another check is starting it".to_string());
+            }
+            source.download_claim = Some(Box::new(download.clone()));
+            Ok(())
+        };
         // A job of its own, so a slow or failed download is watched and
-        // announced like anything else. It is saved and no longer pending in
-        // one step, so a crash leaves it either to be started or watched.
+        // announced like anything else. It is saved, no longer pending and
+        // no longer claimed in one step.
         let started = std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {dir}: {e}")).and_then(|()| {
-            crate::cli::start_and_save(store, &name, &command, Path::new(&dir), 60, clock, |jobs, download| {
-                let source = jobs.iter_mut().find(|source| source.id == job.id && source.download_pending);
-                source.ok_or("the job was removed or runs again")?.download_pending = false;
-                jobs.push(download);
-                Ok(())
-            })
+            crate::cli::start_and_save(
+                store,
+                &name,
+                &command,
+                Path::new(&dir),
+                60,
+                clock,
+                Some(&claim),
+                |jobs, download| {
+                    let claimed =
+                        |source: &Job| source.download_claim.as_ref().is_some_and(|claim| claim.id == download.id);
+                    let source = jobs.iter_mut().find(|source| claimed(source)).ok_or("the claim was lost")?;
+                    source.download_claim = None;
+                    if !source.download_pending {
+                        return Err("the job runs again".to_string());
+                    }
+                    source.download_pending = false;
+                    jobs.push(download);
+                    Ok(())
+                },
+            )
         });
         if let Err(message) = started {
             complain(&format!("cannot fetch the output of {}: {message}", job.name));
         }
     }
     Ok(())
+}
+
+/// Whether the command of a claimed download got past its gate. Its shell
+/// opens the log once it may run, and writes the exit code when it ends. One
+/// still alive without either may have just been let through, so it gets a
+/// moment; one that was never let through leaves as soon as its pipe closes.
+fn has_started(download: &Job) -> bool {
+    let seen = || Path::new(download.text("log")).exists() || Path::new(download.text("exit")).exists();
+    let pid = download.number("pid");
+    for _ in 0..2000 {
+        if seen() || probe::start_ticks(pid) != download.text("ticks") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    seen()
 }
 
 /// For a Kaggle job that just finished or failed and has --output, the job
@@ -622,7 +681,7 @@ mod tests {
     }
 
     /// A clock that removes every job when it is read, which is after the
-    /// download has started and before it is saved.
+    /// download's shell has started and before it is claimed or saved.
     struct Removes<'a>(&'a Store);
 
     impl Clock for Removes<'_> {
@@ -645,6 +704,95 @@ mod tests {
         store.update(|jobs| jobs.push(done)).unwrap();
         start_downloads(&store, &store.load(), &Removes(&store)).unwrap();
         assert_eq!(store.read().unwrap(), []);
+    }
+
+    /// A done kernel whose output is owed, and a stand-in kaggle CLI that
+    /// counts the downloads it is asked for.
+    fn owed_download(dir: &Path) -> (Store, Job, std::path::PathBuf) {
+        let store = Store::new(dir.join("state"));
+        let (cli, count) = (dir.join("kaggle"), dir.join("downloads"));
+        std::fs::write(&cli, format!("#!/bin/sh\necho >>'{}'\n", count.display())).unwrap();
+        std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let spec = serde_json::json!({"kernel": "me/train", "cli": cli, "output": dir.join("out")});
+        let done = Job { download_pending: true, ..with_spec(job("a", "kaggle", "done"), &spec) };
+        store.update(|jobs| jobs.push(done.clone())).unwrap();
+        (store, done, count)
+    }
+
+    fn downloads(count: &Path) -> usize {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !count.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Long enough for a second one to show up, were there one.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::read_to_string(count).map_or(0, |text| text.lines().count())
+    }
+
+    #[test]
+    fn a_download_runs_only_once_its_claim_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _, count) = owed_download(dir.path());
+        let marker = dir.path().join("ran");
+        let command = ["touch".to_string(), marker.display().to_string()];
+        let refuse: crate::cli::Claim = &|_, _| Err("full disk".into());
+        let started = crate::cli::start_and_save(
+            &store,
+            "x",
+            &command,
+            dir.path(),
+            60,
+            &Stopped { now: 5000, asleep: 0 },
+            Some(refuse),
+            |_, _| Ok(()),
+        );
+        assert_eq!(started.err().as_deref(), Some("full disk"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!marker.exists(), "the command ran without a claim");
+        assert_eq!(downloads(&count), 0);
+    }
+
+    #[test]
+    fn a_claimed_download_that_started_is_adopted_not_started_again() {
+        // A check claimed the download, let it start, and died before saving
+        // its job. The command is still running.
+        let dir = tempfile::tempdir().unwrap();
+        let (store, done, count) = owed_download(dir.path());
+        let mut running = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = i64::from(running.id());
+        let log = dir.path().join("d.log");
+        std::fs::write(&log, "").unwrap();
+        let spec = serde_json::json!({"pid": pid, "ticks": probe::start_ticks(pid), "log": log, "exit": dir.path().join("d.exit")});
+        let download = with_spec(job("d", "local", "running"), &spec);
+        store.update(|jobs| jobs[0].download_claim = Some(Box::new(download.clone()))).unwrap();
+
+        start_downloads(&store, &[done], &Stopped { now: 5000, asleep: 0 }).unwrap();
+        let jobs = store.read().unwrap();
+        assert_eq!(jobs.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(), ["a", "d"]);
+        assert!(!jobs[0].download_pending && jobs[0].download_claim.is_none());
+        assert_eq!(downloads(&count), 0, "a second download started");
+        running.kill().unwrap();
+        running.wait().unwrap();
+    }
+
+    #[test]
+    fn a_claimed_download_that_never_started_is_started_once() {
+        // A check claimed the download and died before letting it start, so
+        // its shell left without running anything.
+        let dir = tempfile::tempdir().unwrap();
+        let (store, done, count) = owed_download(dir.path());
+        let spec =
+            serde_json::json!({"pid": 99_999_999, "log": dir.path().join("d.log"), "exit": dir.path().join("d.exit")});
+        let download = with_spec(job("d", "local", "running"), &spec);
+        store.update(|jobs| jobs[0].download_claim = Some(Box::new(download))).unwrap();
+
+        start_downloads(&store, std::slice::from_ref(&done), &Stopped { now: 5000, asleep: 0 }).unwrap();
+        start_downloads(&store, &[done], &Stopped { now: 5000, asleep: 0 }).unwrap();
+        let jobs = store.read().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_ne!(jobs[1].id, "d");
+        assert!(!jobs[0].download_pending && jobs[0].download_claim.is_none());
+        assert_eq!(downloads(&count), 1);
     }
 
     #[test]

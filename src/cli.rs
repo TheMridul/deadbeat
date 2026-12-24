@@ -394,14 +394,22 @@ pub fn start(
     stall: i64,
     clock: &impl Clock,
 ) -> Result<Job, String> {
-    start_and_save(store, name, command, cwd, stall, clock, |jobs, job| {
+    start_and_save(store, name, command, cwd, stall, clock, None, |jobs, job| {
         jobs.push(job);
         Ok(())
     })
 }
 
+/// What `claim` is given: the stored jobs, and the job about to start.
+pub(crate) type Claim<'a> = &'a dyn Fn(&mut Vec<Job>, &Job) -> Result<(), String>;
+
 /// As `start`, but `save` adds the job to the stored ones, under the lock. If
 /// it refuses, the command is stopped.
+///
+/// With `claim`, the job is first recorded with it, under the lock, while its
+/// command waits to start. If that fails, the command never runs; if this
+/// process dies after it, the record says what may be running.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_and_save(
     store: &Store,
     name: &str,
@@ -409,6 +417,7 @@ pub(crate) fn start_and_save(
     cwd: &Path,
     stall: i64,
     clock: &impl Clock,
+    claim: Option<Claim>,
     save: impl FnOnce(&mut Vec<Job>, Job) -> Result<(), String>,
 ) -> Result<Job, String> {
     // Also creates the directories.
@@ -440,9 +449,11 @@ pub(crate) fn start_and_save(
         // once the command has ended; the command does not inherit it.
         // The log and exit files are private, but the command gets back the
         // umask it was started with, so its own files are as it expects.
+        // Nothing runs until this process writes a 1 to the shell's stdin: if
+        // it dies first, the pipe closes and the shell leaves without one.
         .args([
             "-c",
-            r#"trap : TERM INT HUP QUIT; set -- "$(umask)" "$@"; umask 077
+            r#"trap : TERM INT HUP QUIT; [ "$(head -c 1)" = 1 ] || exit 0; set -- "$(umask)" "$@"; umask 077
 (umask "$1"; shift 3; "$@") >"$2" 2>&1 </dev/null; echo $? >"$3""#,
         ])
         .arg("deadbeat-run")
@@ -450,7 +461,7 @@ pub(crate) fn start_and_save(
         .arg(&exit)
         .args(command)
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe, which is all pre_exec requires.
@@ -461,38 +472,63 @@ pub(crate) fn start_and_save(
         });
     }
     let mut child = shell.spawn().map_err(|e| format!("could not start timeout: {e}"))?;
+    let gate = child.stdin.take();
     let pid = i64::from(child.id());
-    // A signal between the trap and the subshell would be lost, and the
-    // command would start all the same. The subshell opens the log once it has
-    // dropped the trap, so nobody learns the pid, or stops the job below,
-    // before that. It takes milliseconds; the limit is for a log that cannot
-    // be opened.
-    for _ in 0..1000 {
-        if log.exists() {
-            break;
+    let job = || {
+        let started = clock.now();
+        Job {
+            id: id.clone(),
+            name: name.to_string(),
+            kind: "local".into(),
+            spec: spec(json!({
+                "command": display_command(command),
+                "cwd": cwd_text,
+                "pid": pid,
+                "ticks": probe::start_ticks(pid),
+                "log": log_text,
+                "exit": exit_text,
+            })),
+            created: started,
+            stall_minutes: stall,
+            state: "running".into(),
+            activity: started,
+            suspend_seen: clock.asleep(),
+            ..Job::default()
         }
-        thread::sleep(Duration::from_millis(1));
-    }
-
-    let started = clock.now();
-    let job = Job {
-        id,
-        name: name.to_string(),
-        kind: "local".into(),
-        spec: spec(json!({
-            "command": display_command(command),
-            "cwd": cwd_text,
-            "pid": pid,
-            "ticks": probe::start_ticks(pid),
-            "log": log_text,
-            "exit": exit_text,
-        })),
-        created: started,
-        stall_minutes: stall,
-        state: "running".into(),
-        activity: started,
-        suspend_seen: clock.asleep(),
-        ..Job::default()
+    };
+    let release = || {
+        gate.ok_or("no pipe to the shell")?
+            .write_all(b"1")
+            .map_err(|e| format!("the shell that runs the command is gone: {e}"))?;
+        // A signal between the trap and the subshell would be lost, and the
+        // command would start all the same. The subshell opens the log once it
+        // has dropped the trap, so nobody learns the pid, or stops the job
+        // below, before that. It takes milliseconds; the limit is for a log
+        // that cannot be opened.
+        for _ in 0..1000 {
+            if log.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok::<(), String>(())
+    };
+    let job = match claim {
+        None => {
+            release()?;
+            job()
+        }
+        Some(claim) => {
+            let job = job();
+            if let Err(message) = store.update(|jobs| claim(jobs, &job)).and_then(|claimed| claimed) {
+                // The pipe closes, and the shell leaves without running anything.
+                drop(release);
+                let _ = child.wait();
+                return Err(message);
+            }
+            release()?;
+            job
+        }
     };
     if let Err(message) = store.update(|jobs| save(jobs, job.clone())).and_then(|saved| saved) {
         // Unwatched, nobody would hear about it; stop it rather than leave it.
