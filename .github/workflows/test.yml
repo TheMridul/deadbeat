@@ -1,0 +1,27 @@
+name: Test
+
+# A pull request is tested as merged into its base, so two that pass alone but
+# break together are caught before the second one merges.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # Pinned to a commit, because a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      # Some tests run their commands in fish too, and skip that without it.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fish
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: node --test tests/*.mjs
