@@ -154,11 +154,11 @@ test("clear finished includes hidden rows and preserves active or uncertain jobs
 })
 
 test("only a backend from this release or later is good enough", () => {
-  for (const good of ["deadbeat 0.4.3\n", "deadbeat 0.4.10\n", "deadbeat 0.5.0\n", "deadbeat 0.10.0", "deadbeat 1.0.0\n"])
+  for (const good of ["deadbeat 0.4.4\n", "deadbeat 0.4.10\n", "deadbeat 0.5.0\n", "deadbeat 0.10.0", "deadbeat 1.0.0\n"])
     assert.equal(Model.backend(good), "ok", good)
-  for (const old of ["deadbeat 0.4.2\n", "deadbeat 0.4.1\n", "deadbeat 0.4.0\n", "deadbeat 0.3.9\n", "deadbeat 0.0.99\n"])
+  for (const old of ["deadbeat 0.4.3\n", "deadbeat 0.4.2\n", "deadbeat 0.4.1\n", "deadbeat 0.4.0\n", "deadbeat 0.3.9\n", "deadbeat 0.0.99\n"])
     assert.equal(Model.backend(old), "old", old)
-  for (const none of ["", undefined, "deadbeat", "0.4.3", "deadbeat 0.4.3-rc1\n", "sh: deadbeat: not found\n"])
+  for (const none of ["", undefined, "deadbeat", "0.4.4", "deadbeat 0.4.4-rc1\n", "sh: deadbeat: not found\n"])
     assert.equal(Model.backend(none), "missing", String(none))
 })
 
