@@ -25,7 +25,7 @@ It's two parts in one repository:
 | A local command | `deadbeat run --name N -- COMMAND...` | its log is quiet for `--stall` minutes (20) |
 | A log on an ssh host | `deadbeat add ssh --name N --host H --log PATH [--pid PID]` | the log is quiet for `--stall` minutes (20) |
 | An EC2 instance | `deadbeat add ec2 --name N --instance ID [--region R]` | never; it ends when the instance stops |
-| A branch a loop pushes to | `deadbeat add git --name N --repo OWNER/REPO --branch B` | no new commit for `--stall` minutes (180) |
+| A branch a loop pushes to | `deadbeat add git --name N --repo OWNER/REPO --branch B` | no new commit for `--stall` minutes (180), counted from when you add it at the earliest |
 | A Kaggle kernel run | `deadbeat add kaggle --name N --kernel OWNER/SLUG [--output DIR]` | never; it is done on complete, failed on error or cancel |
 
 `deadbeat run` starts the command in its own session, so it survives the
@@ -49,6 +49,14 @@ files with matching names in `DIR` are left alone or reported as conflicts.
 Notifications go through `notify-send`, so Do Not Disturb silences them like
 any other app's. When one cannot be shown, say before the desktop has started,
 each later check tries it again for as long as the job stays in that state.
+You are also told once when a job could not be checked for 30 minutes (its host
+is gone, or a sign-in has expired), and when `jobs.json` is damaged, since then
+nothing is watched.
+
+A finished local or ssh job is final and is not checked again, so you can delete
+its log or switch off its host. An instance that starts again or a kernel that
+runs again is followed as before.
+
 The timer's journal (`journalctl --user -u deadbeat`) logs each one it sends
 or fails to send.
 

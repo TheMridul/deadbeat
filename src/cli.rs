@@ -537,7 +537,8 @@ fn check(o: &Options) -> Result<(), String> {
     o.takes("check", &[])?;
     o.at_most(1)?;
     let store = Store::open();
-    let results = check::probe_all(store.read()?, &System);
+    let jobs = store.read().inspect_err(|message| check::report_damage(&store, message))?;
+    let results = check::probe_all(jobs, &System);
     check::record(&store, &results, &System)?;
     print_jobs(&store.load(), o.json)
 }

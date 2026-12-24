@@ -202,9 +202,12 @@ echo "$(readlink /proc/self/fd/0) $LD_LIBRARY_PATH" >"$replies/{name}.given"
     }
 
     fn save(&self, results: &[Job]) -> Vec<String> {
-        let alerts = self.store.update(|stored| check::merge(stored, results, self.clock.now())).unwrap();
-        assert_eq!(alerts.retry.len(), 0);
-        alerts.new.iter().map(|job| format!("{} {}", job.name, job.state)).collect()
+        let announce = |stored: &mut Vec<Job>| {
+            check::merge(stored, results, self.clock.now());
+            let owed = stored.iter_mut().filter(|job| check::is_owed(job));
+            owed.map(|job| format!("{} {}", job.name, std::mem::take(&mut job.unsent))).collect()
+        };
+        self.store.update(announce).unwrap()
     }
 
     fn job(&self, name: &str) -> Job {
@@ -1002,6 +1005,8 @@ fn remote_jobs_are_followed_from_running_to_their_end() {
     machine.set_reply("aws", r#"{"state":"terminated","reason":"User initiated"}"#);
     machine.set_reply("gh", &format!("{} Add the loader\n", System.now() - 4 * HOUR));
     machine.set_reply("kaggle", "me/train has status \"KernelWorkerStatus.COMPLETE\"\n");
+    // The loop has been watched for as long as it has been quiet.
+    machine.store.update(|jobs| jobs.iter_mut().for_each(|job| job.created -= 4 * HOUR)).unwrap();
     let expected = [
         notification("critical", "host has stalled", "epoch 3"),
         notification("normal", "instance has ended", "terminated: User initiated"),
@@ -1048,12 +1053,13 @@ fn a_probe_that_fails_is_unknown_and_leaves_the_other_jobs_alone() {
     );
     assert_eq!(machine.job("host").activity, last_seen);
 
-    // Every remote probe fails at once: nothing to announce.
+    // Every remote probe fails at once: nothing to announce, and what has
+    // finished stays so.
     for name in ["aws", "gh", "kaggle"] {
         fs::remove_file(machine.reply(name)).unwrap();
     }
     assert_eq!(machine.deadbeat_check(), NOTHING);
-    assert_eq!(REMOTE.map(|name| machine.state(name)), ["unknown"; 4]);
+    assert_eq!(REMOTE.map(|name| machine.state(name)), ["unknown", "unknown", "unknown", "done"]);
     assert_eq!(machine.job("instance").detail, "AWS session ended; run aws login");
     assert_eq!(export.state(), "done");
 
@@ -1183,7 +1189,7 @@ fn output_that_could_not_be_fetched_is_fetched_once_it_can_be() {
     // While Kaggle cannot be reached a download would only fail, so it waits.
     fs::rename(machine.reply("kaggle"), machine.reply("offline")).unwrap();
     assert_eq!(machine.deadbeat_check(), NOTHING);
-    assert_eq!((machine.state("kernel").as_str(), names(&machine).len()), ("unknown", 1));
+    assert_eq!((machine.state("kernel").as_str(), names(&machine).len()), ("done", 1));
 
     fs::rename(machine.reply("offline"), machine.reply("kaggle")).unwrap();
     assert_eq!(machine.deadbeat_check(), NOTHING);
@@ -1200,11 +1206,12 @@ fn output_that_could_not_be_fetched_is_fetched_once_it_can_be() {
 }
 
 #[test]
-fn a_check_killed_before_the_download_starts_leaves_it_to_the_next() {
+fn a_check_killed_half_way_leaves_the_rest_to_the_next() {
     let machine = Machine::new();
     let output = machine.dir.path().join("out");
     watch_finished_kernel(&machine, machine.dir.path().join("state").as_os_str(), Some(output.to_str().unwrap()));
-    // Showing the notification comes between saving the ending and the download.
+    // It dies showing the notification, after saving the ending and before
+    // the download.
     let notifier = machine.dir.path().join("bin/notify-send");
     let working = machine.dir.path().join("bin/notify-send.working");
     fs::rename(&notifier, &working).unwrap();
@@ -1214,8 +1221,65 @@ fn a_check_killed_before_the_download_starts_leaves_it_to_the_next() {
     assert_eq!((machine.job("kernel").notified.as_str(), names(&machine).len()), ("done", 1));
 
     fs::rename(&working, &notifier).unwrap();
-    machine.deadbeat_check();
+    assert_eq!(machine.deadbeat_check(), [notification("normal", "kernel is done", "Complete")]);
     assert_eq!(names(&machine), ["kernel", "kernel output"]);
+}
+
+#[test]
+fn a_host_that_is_gone_for_half_an_hour_is_announced_once() {
+    let machine = Machine::new();
+    machine.deadbeat(&["add", "ssh", "--name", "train", "--host", "gone", "--log", "x", "--json"]);
+    for _ in 0..6 {
+        assert_eq!(machine.deadbeat_check(), NOTHING);
+    }
+    machine.store.update(|jobs| jobs[0].unknown_since -= 30 * MINUTE).unwrap();
+    let refused = "ssh: connect to host gone port 22: Connection refused";
+    assert_eq!(machine.deadbeat_check(), [notification("critical", "train cannot be checked", refused)]);
+    assert_eq!(machine.deadbeat_check(), NOTHING);
+}
+
+#[test]
+fn a_finished_job_whose_log_is_deleted_did_not_fail() {
+    let machine = Machine::new();
+    let build = machine.deadbeat_run("build");
+    build.says("linked");
+    build.exits(0);
+    assert_eq!(machine.deadbeat_check(), [notification("normal", "build is done", "linked")]);
+    for file in ["log", "exit"] {
+        fs::remove_file(build.job.text(file)).unwrap();
+    }
+    assert_eq!(machine.deadbeat_check(), NOTHING);
+    assert_eq!((build.state(), build.detail()), ("done".into(), "linked".into()));
+}
+
+#[test]
+fn a_branch_that_was_quiet_before_it_was_watched_has_not_stalled() {
+    let machine = Machine::new();
+    machine.set_reply("gh", &format!("{} Old work\n", System.now() - 5 * HOUR));
+    machine.deadbeat(&["add", "git", "--name", "loop", "--repo", "me/lab", "--branch", "agent-loop", "--json"]);
+    assert_eq!(machine.deadbeat_check(), NOTHING);
+    assert_eq!(machine.state("loop"), "running");
+    machine.store.update(|jobs| jobs[0].created -= 4 * HOUR).unwrap();
+    assert_eq!(machine.deadbeat_check(), [notification("critical", "loop has stalled", "Old work")]);
+}
+
+#[test]
+fn a_damaged_jobs_file_is_announced_once_for_each_damage() {
+    let machine = Machine::new();
+    machine.store.update(|_| ()).unwrap();
+    let check = || {
+        let status = machine.command(&["check"]).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        assert!(!status.success());
+        machine.new_notifications()
+    };
+    fs::write(machine.store.path(), "{").unwrap();
+    let said = check();
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("|critical|--|Deadbeat is not watching any job|") && said[0].contains("is damaged"), "{said:?}");
+    assert_eq!(check(), NOTHING);
+    fs::write(machine.store.path(), r#"{"jobs": 1}"#).unwrap();
+    assert_eq!(check().len(), 1);
+    assert_eq!(fs::read_to_string(machine.store.path()).unwrap(), r#"{"jobs": 1}"#);
 }
 
 #[test]

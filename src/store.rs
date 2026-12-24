@@ -43,9 +43,16 @@ pub struct Job {
     pub suspend_seen: i64,
     /// the state a notification last went out for
     pub notified: String,
-    /// the state whose notification notify-send failed to show, tried again
-    /// at each check while the job stays in that state
+    /// the state whose notification has yet to be shown, set when the change
+    /// is saved and cleared once notify-send has shown it. Each check tries it
+    /// while the job stays in that state.
     pub unsent: String,
+    /// when the checks that fail now began to, or 0 if the last one worked
+    pub unknown_since: i64,
+    /// how many have failed since
+    pub unknown_checks: i64,
+    /// whether a notification went out for that
+    pub unknown_notified: bool,
     /// kaggle jobs: the output has yet to be fetched, set when the kernel ends
     /// and cleared when the job that fetches it is saved
     pub download_pending: bool,
@@ -68,6 +75,9 @@ impl Default for Job {
             suspend_seen: -1,
             notified: String::new(),
             unsent: String::new(),
+            unknown_since: 0,
+            unknown_checks: 0,
+            unknown_notified: false,
             download_pending: false,
         }
     }
@@ -177,6 +187,16 @@ impl Store {
     /// first, never inside an update.
     pub fn lock_downloads(&self) -> Result<File, String> {
         self.lock("downloads.lock")
+    }
+
+    /// Keeps other checks from sending notifications, in the same way.
+    pub fn lock_notifications(&self) -> Result<File, String> {
+        self.lock("notifications.lock")
+    }
+
+    /// Which damage to jobs.json the user has been told of.
+    pub fn damage_path(&self) -> PathBuf {
+        self.dir.join("damage-notified")
     }
 
     /// Holds a lock file in the state directory, which must exist.
@@ -680,17 +700,20 @@ mod tests {
         fn any_job() -> impl Strategy<Value = Job> {
             (
                 any::<[String; 7]>(),
-                any::<[i64; 6]>(),
-                any::<bool>(),
+                any::<[i64; 8]>(),
+                any::<[bool; 2]>(),
                 prop::collection::btree_map(any::<String>(), value(), 0..5),
             )
-                .prop_map(|(texts, numbers, download_pending, spec)| {
+                .prop_map(|(texts, numbers, flags, spec)| {
                     let [id, name, kind, state, detail, notified, unsent] = texts;
-                    let [created, stall_minutes, activity, checked, suspended, suspend_seen] = numbers;
+                    let [
+                        created, stall_minutes, activity, checked, suspended, suspend_seen, unknown_since, unknown_checks,
+                    ] = numbers;
+                    let [unknown_notified, download_pending] = flags;
                     let spec = spec.into_iter().collect();
                     Job {
                         id, name, kind, spec, created, stall_minutes, state, detail, activity, checked, suspended,
-                        suspend_seen, notified, unsent, download_pending,
+                        suspend_seen, notified, unsent, unknown_since, unknown_checks, unknown_notified, download_pending,
                     }
                 })
         }

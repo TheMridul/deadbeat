@@ -908,8 +908,8 @@ fn errors_nobody_can_read_never_panic() {
 
 #[test]
 fn every_notification_goes_out_though_nobody_reads_what_check_says() {
-    // As in deadbeat check 2>&1 | head -1. Each is claimed before the first is
-    // sent, so one that is not sent now never is.
+    // As in deadbeat check 2>&1 | head -1. Neither is
+    // left to the next check.
     let sandbox = Sandbox::new();
     sandbox.script("bin/notify-send", "echo \"$*\" >> \"$0.calls\"");
     sandbox.script("bin/aws", "echo '{\"state\": \"stopped\"}'");

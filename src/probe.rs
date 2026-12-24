@@ -425,6 +425,11 @@ pub fn evaluate(job: &mut Job, code: i32, out: &[u8], err: &[u8], now: i64) {
             }
             job.detail = printable(&unescape_tsv(message));
             mark_activity(job, date, now);
+            // A loop that is about to start has not been quiet since the last
+            // commit someone else made: silence counts from when watching began.
+            if now.saturating_sub(job.created) <= job.stall_minutes.saturating_mul(60) {
+                job.state = "running".into();
+            }
         }
         _ => {}
     }

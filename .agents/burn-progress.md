@@ -100,10 +100,9 @@ One CLI test failed once in the first coverage run of the third round, just afte
 
 ## Next
 
-- A check killed between claiming a notification and sending it loses that notification (reproduced with `kill -9`). Marking each alert unsent when it is claimed, and clearing it once shown, would fix it, but overlapping checks could then send one twice. Needs a decision.
 - Install `cargo-fuzz` (it also needs a nightly toolchain) if a fuzz target is wanted. Good first targets: `probe::evaluate` and `probe::last_line`.
 - macOS hosts over ssh probably never worked: the probe uses `stat -c`, which BSD `stat` lacks. Falling back to `stat -L -f %m` should fix it. Needs a Mac to check.
 - Nothing here ran under dash, busybox, zsh or csh. The kill fix was measured with bash as `sh`.
-- From reading only, not tested: over 64 KiB of login text before the ssh marker loses the answer; `record` skips the Kaggle download when marking a notification unsent fails; a `<` in a log line may be read as markup by some notification daemons; an ssh client older than 7.6 may reject `RemoteCommand=none`.
+- From reading only, not tested: over 64 KiB of login text before the ssh marker loses the answer; a `<` in a log line may be read as markup by some notification daemons; an ssh client older than 7.6 may reject `RemoteCommand=none`.
 - A log dated in the future delays a stall until the clock catches up. A test pins that it does stall in the end.
 - `cargo fmt --check` is not clean, and was not on `main`: there is no `rustfmt.toml`. The code is close to `max_width = 120, use_small_heuristics = "Max"`. Committing that file and one formatting pass would make the check useful.
