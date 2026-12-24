@@ -70,7 +70,7 @@ Panel {
     if (backend === "old") return strings.t("status.outdated")
     if (backend === "missing") return strings.t("status.notInstalled")
     var parts = []
-    var keys = ["stalled", "failed", "running"]
+    var keys = ["stalled", "failed", "unknown", "running"]
     for (var i = 0; i < keys.length; i++) {
       var n = summary[keys[i]]
       if (n > 0) parts.push(strings.tn("status." + keys[i], n).arg(Commons.I18n.formatNumber(n)))
@@ -184,7 +184,10 @@ Panel {
   Process {
     id: checkProc
     command: ["deadbeat", "check", "--json"]
-    onExited: root.reload()
+    onExited: function(code) {
+      if (code !== 0) root.message = strings.t("cannotCheck")
+      root.reload()
+    }
   }
 
   Process {

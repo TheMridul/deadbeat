@@ -5,6 +5,7 @@
   "status.running": { "one": "%1 running", "other": "%1 running" },
   "status.stalled": { "one": "%1 stalled", "other": "%1 stalled" },
   "status.failed": { "one": "%1 failed", "other": "%1 failed" },
+  "status.unknown": { "one": "%1 unknown", "other": "%1 unknown" },
   "state.running": "Running",
   "state.stalled": "Stalled",
   "state.done": "Done",
@@ -31,5 +32,6 @@
   "aws.ended": "AWS: session ended",
   "clearFinished": "Clear finished",
   "cleared": {"one": "Cleared %1 finished job.", "other": "Cleared %1 finished jobs."},
-  "cannotRemove": "Could not clear a job. Try again."
+  "cannotRemove": "Could not clear a job. Try again.",
+  "cannotCheck": "The check failed. Run deadbeat check in a terminal to see why."
 }
