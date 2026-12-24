@@ -56,6 +56,11 @@ pub struct Job {
     /// kaggle jobs: the output has yet to be fetched, set when the kernel ends
     /// and cleared when the job that fetches it is saved
     pub download_pending: bool,
+    /// kaggle jobs: the job that fetches the output, saved before its command
+    /// may start. A check that dies before saving that job leaves it here,
+    /// and the next one adopts it if it started, or starts it again if not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_claim: Option<Box<Job>>,
 }
 
 impl Default for Job {
@@ -79,6 +84,7 @@ impl Default for Job {
             unknown_checks: 0,
             unknown_notified: false,
             download_pending: false,
+            download_claim: None,
         }
     }
 }
@@ -714,6 +720,7 @@ mod tests {
                     Job {
                         id, name, kind, spec, created, stall_minutes, state, detail, activity, checked, suspended,
                         suspend_seen, notified, unsent, unknown_since, unknown_checks, unknown_notified, download_pending,
+                        download_claim: None,
                     }
                 })
         }
