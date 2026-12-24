@@ -38,7 +38,9 @@ An EC2 instance that terminates stays `ended` after AWS forgets it, about an
 hour later. A Kaggle kernel counts as running while it is queued or running.
 With `--output DIR`, deadbeat fetches the kernel's output into `DIR` once the
 run completes or fails (a failed run's output holds its log), as a job of its
-own, so you hear when the download finishes too. Deadbeat finds the `kaggle`
+own, so you hear when the download finishes too. If that job cannot start, say
+because `DIR` is on a disk that is not mounted, each later check tries again
+while the run stays complete or failed. Deadbeat finds the `kaggle`
 CLI on the PATH or in `./.venv/bin/` when you add the job, or takes
 `--kaggle PATH`, and uses the sign-in that CLI already has.
 The downloader does not pass Kaggle's forced-overwrite option, so existing
