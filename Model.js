@@ -8,9 +8,9 @@ var MAX_JOBS = 200
 var MAX_TEXT = 300
 // The oldest backend the panel works with, and the release its install steps
 // build. Older ones can leave a stopped job's command running.
-var BACKEND = "0.4.1"
+var BACKEND = "0.4.2"
 // That release's commit. The steps name it because a tag can be moved.
-var BACKEND_COMMIT = "6a34cabf44f53578ce765c14733c9310df169881"
+var BACKEND_COMMIT = "df36ef1e4167d291ba9812524a7f95fde67a16e4"
 var STATES = ["running", "stalled", "done", "failed", "ended", "unknown"]
 
 function text(value, limit) {
