@@ -5,6 +5,7 @@
   "status.running": { "one": "%1 चल रहा है", "other": "%1 चल रहे हैं" },
   "status.stalled": { "one": "%1 अटका हुआ", "other": "%1 अटके हुए" },
   "status.failed": { "one": "%1 विफल", "other": "%1 विफल" },
+  "status.unknown": { "one": "%1 अज्ञात", "other": "%1 अज्ञात" },
   "state.running": "चल रहा है",
   "state.stalled": "अटका हुआ",
   "state.done": "पूरा हुआ",
@@ -31,5 +32,6 @@
   "aws.ended": "AWS: सेशन खत्म हो गया",
   "clearFinished": "खत्म हुई जॉब हटाएँ",
   "cleared": {"one": "%1 खत्म हुई जॉब हटाई।", "other": "%1 खत्म हुई जॉब हटाईं।"},
-  "cannotRemove": "जॉब नहीं हटी। फिर कोशिश करें।"
+  "cannotRemove": "जॉब नहीं हटी। फिर कोशिश करें।",
+  "cannotCheck": "जाँच नहीं हो पाई। कारण देखने के लिए टर्मिनल में deadbeat check चलाएँ।"
 }

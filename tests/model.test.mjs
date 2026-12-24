@@ -50,17 +50,19 @@ test("text of many lines takes one line of the panel", () => {
   assert.deepEqual([job.name, job.detail, job.source], ["night run", "step 1 step 2", "sh -c 'set -e make make check '"])
 })
 
-test("a long list keeps the jobs that still matter", () => {
-  // Jobs are added at the end, and finished ones stay until someone clears them.
+test("clear finished reaches every finished job of a long list", () => {
   const old = (state) => Array.from({ length: 300 }, (_, i) => ({ id: `${state}${i}`, state, activity: i + 1 }))
-  const live = [{ id: "stuck", state: "stalled" }, { id: "train", state: "running" }, { id: "lost", state: "unknown" }]
-  const jobs = Model.parseJobs(file([live[0], ...old("failed"), ...old("done"), ...live.slice(1)]))
-  assert.equal(jobs.length, 200)
-  assert.deepEqual(jobs.filter((job) => !/\d/.test(job.id)).map((job) => job.id).sort(), ["lost", "stuck", "train"])
-  // Then the latest failures.
-  assert.equal(jobs.filter((job) => job.state === "failed").length, 197)
-  assert.ok(jobs.some((job) => job.id === "failed299"))
-  assert.ok(!jobs.some((job) => job.id === "failed0"))
+  const jobs = Model.parseJobs(file([...old("failed"), ...old("done"), { id: "train", state: "running" }]))
+  assert.equal(Model.finishedIds(jobs).length, 600)
+  assert.equal(Model.summary(jobs).running, 1)
+})
+
+test("every string the panel asks for is in every language", () => {
+  const read = (path) => readFileSync(new URL("../" + path, import.meta.url), "utf8")
+  const [en, hi] = ["en", "hi"].map((language) => JSON.parse(read(`i18n/${language}.json`)))
+  assert.deepEqual(Object.keys(hi).sort(), Object.keys(en).sort())
+  for (const [, key] of read("Panel.qml").matchAll(/strings\.tn?\("([\w.]+)"[,)]/g)) assert.ok(key in en, key)
+  for (const state of ["stalled", "failed", "unknown", "running"]) assert.ok(`status.${state}` in en, state)
 })
 
 test("a value too long to keep whole is never used cut short", () => {
@@ -296,7 +298,6 @@ test("whatever is in the file, the jobs are typed, capped and safe to open", () 
     let raw = file(Array.from({ length: random() < 0.02 ? 250 : below(8) }, job)).replace(/1e\+308/g, () => pick(["1e308", "1e999"]))
     if (random() < 0.2) raw = raw.slice(0, below(raw.length))
     const jobs = Model.parseJobs(raw)
-    assert.ok(jobs.length <= 200)
     for (const job of jobs) {
       for (const [key, limit] of Object.entries(limits)) {
         assert.equal(typeof job[key], "string", key)

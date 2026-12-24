@@ -48,7 +48,8 @@ Each job has `id`, `name`, `kind`, `state` (`running`, `stalled`, `done`,
 `failed`, `ended`, `unknown`), `detail` (latest log line, commit or error),
 `activity` (last sign of life, epoch seconds) and `source`. `unknown` means
 the check itself failed; `detail` says why, often an expired `aws login` or a
-missing Kaggle sign-in.
+missing Kaggle sign-in. The user is notified once that has gone on for 30
+minutes.
 
 Report what deadbeat says rather than re-deriving it. When you are done with a
 job, `deadbeat remove ID` stops watching it (the job itself keeps running).
