@@ -7,8 +7,10 @@
 var MAX_JOBS = 200
 var MAX_TEXT = 300
 // The oldest backend the panel works with, and the release its install steps
-// pin. Older ones can leave a stopped job's command running.
-var BACKEND = "0.4.1"
+// build. Older ones can leave a stopped job's command running.
+var BACKEND = "0.4.2"
+// That release's commit. The steps name it because a tag can be moved.
+var BACKEND_COMMIT = "df36ef1e4167d291ba9812524a7f95fde67a16e4"
 var STATES = ["running", "stalled", "done", "failed", "ended", "unknown"]
 
 function text(value, limit) {
@@ -53,10 +55,14 @@ function backend(raw) {
   return "ok"
 }
 
-// Its own directory, so that an older clone is not in the way.
+// Its own directory, so that an older clone is not in the way. Every step needs
+// the one before it, so that nothing but the pinned commit is ever built.
 function installCommand() {
-  return "git clone --branch v" + BACKEND + " https://github.com/TheMridul/deadbeat deadbeat-" + BACKEND + "\n"
-    + "cd deadbeat-" + BACKEND + "/pkgbuild && makepkg -si"
+  var dir = "deadbeat-" + BACKEND
+  return "git clone https://github.com/TheMridul/deadbeat " + dir + " &&\n"
+    + "cd " + dir + " && git checkout --detach " + BACKEND_COMMIT + " &&\n"
+    + "test \"$(git rev-parse HEAD)\" = " + BACKEND_COMMIT + " &&\n"
+    + "cd pkgbuild && makepkg -si"
 }
 
 function source(kind, s) {
