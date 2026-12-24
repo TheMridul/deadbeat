@@ -168,10 +168,62 @@ test("the version and the pinned install steps agree everywhere", () => {
   assert.match(read("pkgbuild/PKGBUILD"), new RegExp(`^pkgver=${version}$`, "m"))
   assert.equal(Model.backend(`deadbeat ${version}\n`), "ok")
   const steps = Model.installCommand()
-  assert.ok(steps.includes(`--branch v${version} `), steps)
+  assert.ok(steps.includes(` deadbeat-${version} `), steps)
+  assert.match(steps, /\b[0-9a-f]{40}\b/)
+  assert.doesNotMatch(steps, /--branch|\bv\d/, "a tag can be moved")
   assert.ok(read("README.md").includes(steps), "README has other install steps")
   assert.doesNotMatch(read("Panel.qml") + read("README.md"), /yay/)
 })
+
+// Runs the install steps against a local repository whose release tag was moved
+// to another commit, with a makepkg that only says which source it was given.
+for (const shell of ["sh", "fish"]) {
+  const missing = spawnSync(shell, ["-c", "true"]).error ? `${shell} is not installed` : false
+  test(`the install steps build only the pinned commit in ${shell}`, { skip: missing }, () => {
+    const home = mkdtempSync(join(tmpdir(), "deadbeat-"))
+    try {
+      const origin = join(home, "origin")
+      const env = {
+        HOME: home, PATH: join(home, "bin") + ":" + process.env.PATH, GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com"
+      }
+      const git = (...args) => {
+        const ran = spawnSync("git", ["-C", origin, ...args], { env, encoding: "utf8" })
+        assert.equal(ran.status, 0, ran.stderr)
+        return ran.stdout.trim()
+      }
+      const commit = (source) => {
+        writeFileSync(join(origin, "pkgbuild", "PKGBUILD"), source)
+        git("add", ".")
+        git("commit", "-qm", source)
+        return git("rev-parse", "HEAD")
+      }
+      mkdirSync(join(home, "bin"))
+      writeFileSync(join(home, "bin", "makepkg"), "#!/bin/sh\necho \"built $(cat PKGBUILD)\"\n", { mode: 0o755 })
+      mkdirSync(join(origin, "pkgbuild"), { recursive: true })
+      git("init", "-q")
+      const reviewed = commit("reviewed")
+      commit("other")
+      git("tag", "v" + JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8")).version)
+      writeFileSync(join(home, ".gitconfig"), `[url "${origin}"]\n\tinsteadOf = https://github.com/TheMridul/deadbeat\n`)
+
+      const install = (name, pin) => {
+        const cwd = join(home, name)
+        mkdirSync(cwd, { recursive: true })
+        const steps = Model.installCommand().replace(/\b[0-9a-f]{40}\b/g, pin)
+        return spawnSync(shell, ["-c", steps], { cwd, env, encoding: "utf8" })
+      }
+      const good = install("good", reviewed)
+      assert.equal(good.stdout.trim(), "built reviewed", good.stderr)
+      assert.doesNotMatch(install("absent", "0".repeat(40)).stdout, /built/)
+      // The clone fails when its directory exists, and what is in there is not built.
+      writeFileSync(join(home, "good", Model.installCommand().match(/deadbeat-[\d.]+/)[0], "pkgbuild", "PKGBUILD"), "changed")
+      assert.doesNotMatch(install("good", reviewed).stdout, /built/)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+}
 
 // Runs a command as sshd does for a user whose login shell is `shell`, and
 // resolves to the first text it prints. tail -f never ends, so then it is killed.

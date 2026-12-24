@@ -52,12 +52,15 @@ or fails to send.
 
 ## Install
 
-Build and install the tool as an Arch package from its release tag, then start
-its timer. To update, run the same steps for the new version:
+Build and install the tool as an Arch package, then start its timer. The steps
+check out the release by its full commit, since a tag can be moved, and build
+nothing if that fails. To update, run the same steps for the new version:
 
 ```sh
-git clone --branch v0.4.1 https://github.com/TheMridul/deadbeat deadbeat-0.4.1
-cd deadbeat-0.4.1/pkgbuild && makepkg -si
+git clone https://github.com/TheMridul/deadbeat deadbeat-0.4.1 &&
+cd deadbeat-0.4.1 && git checkout --detach 6a34cabf44f53578ce765c14733c9310df169881 &&
+test "$(git rev-parse HEAD)" = 6a34cabf44f53578ce765c14733c9310df169881 &&
+cd pkgbuild && makepkg -si
 systemctl --user enable --now deadbeat.timer
 deadbeat skill install    # teaches coding agents to use it
 ```
