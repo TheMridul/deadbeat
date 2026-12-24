@@ -67,9 +67,9 @@ check out the release by its full commit, since a tag can be moved, and build
 nothing if that fails. To update, run the same steps for the new version:
 
 ```sh
-git clone https://github.com/TheMridul/deadbeat deadbeat-0.4.3 &&
-cd deadbeat-0.4.3 && git checkout --detach 40cf7e636603c8af777e8e9bd242f48b3007a39b &&
-test "$(git rev-parse HEAD)" = 40cf7e636603c8af777e8e9bd242f48b3007a39b &&
+git clone https://github.com/TheMridul/deadbeat deadbeat-0.4.4 &&
+cd deadbeat-0.4.4 && git checkout --detach 95d2677d8bc636e8e789ea327dd63a1508cc8e20 &&
+test "$(git rev-parse HEAD)" = 95d2677d8bc636e8e789ea327dd63a1508cc8e20 &&
 cd pkgbuild && makepkg -si
 systemctl --user enable --now deadbeat.timer
 deadbeat skill install    # teaches coding agents to use it
@@ -81,7 +81,7 @@ Then add the bar plugin on Omarchy:
 omarchy plugin add https://github.com/TheMridul/deadbeat.git --enable
 ```
 
-The plugin needs `deadbeat` 0.4.3 or newer; without it, the panel shows no
+The plugin needs `deadbeat` 0.4.4 or newer; without it, the panel shows no
 jobs, only how to install it. By default the icon hides when there are no jobs.
 
 ## Remove
