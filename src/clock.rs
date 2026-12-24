@@ -24,15 +24,37 @@ impl Clock for System {
             let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             // SAFETY: clock_gettime only writes the timespec it is given.
             unsafe { libc::clock_gettime(clock, &raw mut time) };
-            time.tv_sec
+            time
         };
-        (read(libc::CLOCK_BOOTTIME) - read(libc::CLOCK_MONOTONIC)).max(0)
+        seconds_between(read(libc::CLOCK_MONOTONIC), read(libc::CLOCK_BOOTTIME))
     }
+}
+
+/// Whole seconds from one reading to a later one, and 0 if it is not later.
+/// The parts of a second count: without them, clocks that tick over at
+/// different moments give a second more or less from one call to the next.
+fn seconds_between(from: libc::timespec, to: libc::timespec) -> i64 {
+    let borrow = i64::from(to.tv_nsec < from.tv_nsec);
+    (to.tv_sec - from.tv_sec - borrow).max(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_sleep_is_the_same_seconds_whenever_it_is_read() {
+        let at = |millis: i64| libc::timespec { tv_sec: millis / 1000, tv_nsec: millis % 1000 * 1_000_000 };
+        // 90.6 seconds asleep in all, read every 0.3 seconds. A job adds up
+        // each rise it sees and no fall, so a reading that wavers forgives it
+        // time that nobody slept.
+        let readings = (0..100).map(|i| 5_000_000 + i * 300).map(|awake| seconds_between(at(awake), at(awake + 90_600)));
+        let readings: Vec<i64> = readings.collect();
+        assert_eq!(readings, [90; 100]);
+        assert_eq!(seconds_between(at(1999), at(2000)), 0);
+        assert_eq!(seconds_between(at(1999), at(2999)), 1);
+        assert_eq!(seconds_between(at(2000), at(1999)), 0);
+    }
 
     #[test]
     fn the_suspend_clock_reads() {

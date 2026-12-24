@@ -12,7 +12,28 @@ var BACKEND = "0.4.1"
 var STATES = ["running", "stalled", "done", "failed", "ended", "unknown"]
 
 function text(value, limit) {
-  return typeof value === "string" ? value.slice(0, limit || MAX_TEXT) : ""
+  if (typeof value !== "string") return ""
+  // An emoji is two units of a string, and half of one shows as a box.
+  return value.slice(0, limit || MAX_TEXT).replace(/[\ud800-\udbff]$/, "")
+}
+
+// Text that names a file, host, page or job. Cut short it would name another,
+// so past the limit it is as good as missing. So is one with half a character
+// in it, which no file or page has.
+function exact(value, limit) {
+  if (typeof value !== "string" || value.length > limit) return ""
+  try {
+    encodeURIComponent(value)
+  } catch (e) {
+    return ""
+  }
+  return value
+}
+
+// Text for a label, which would grow by a line for each newline in it. A
+// command is often a whole script.
+function line(value, limit) {
+  return typeof value === "string" ? text(value.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, " ").trim(), limit) : ""
 }
 
 function number(value) {
@@ -38,14 +59,13 @@ function installCommand() {
     + "cd deadbeat-" + BACKEND + "/pkgbuild && makepkg -si"
 }
 
-function source(job) {
-  var s = job.spec
-  if (job.kind === "local") return text(s.command)
-  if (job.kind === "ssh") return text(s.host) + ":" + text(s.log)
-  if (job.kind === "ec2") return text(s.instance)
-  if (job.kind === "git") return text(s.repo) + "@" + text(s.branch)
-  if (job.kind === "kaggle") return text(s.kernel)
-  return job.kind
+function source(kind, s) {
+  if (kind === "local") return line(s.command)
+  if (kind === "ssh") return line(s.host) + ":" + line(s.log)
+  if (kind === "ec2") return line(s.instance)
+  if (kind === "git") return line(s.repo) + "@" + line(s.branch)
+  if (kind === "kaggle") return line(s.kernel)
+  return kind
 }
 
 // jobs.json text to a clean list. Bad JSON is no jobs, never an exception.
@@ -56,33 +76,37 @@ function parseJobs(raw) {
   } catch (e) {
     return []
   }
-  var list = parsed && Array.isArray(parsed.jobs) ? parsed.jobs.slice(0, MAX_JOBS) : []
+  var list = parsed && Array.isArray(parsed.jobs) ? parsed.jobs : []
   var jobs = []
   for (var i = 0; i < list.length; i++) {
     var j = list[i]
     if (!j || typeof j !== "object") continue
     var spec = j.spec && typeof j.spec === "object" ? j.spec : {}
     var job = {
-      id: text(j.id, 32),
-      name: text(j.name, 120),
-      kind: text(j.kind, 16),
+      id: exact(j.id, 255),
+      name: line(j.name, 120),
+      kind: line(j.kind, 16),
       spec: {
-        command: text(spec.command), host: text(spec.host, 255), log: text(spec.log, 1024),
-        instance: text(spec.instance, 64), region: text(spec.region, 32),
-        repo: text(spec.repo, 200), branch: text(spec.branch, 255),
-        kernel: text(spec.kernel, 200)
+        // PATH_MAX is 4096
+        host: exact(spec.host, 255), log: exact(spec.log, 4096),
+        instance: exact(spec.instance, 64), region: exact(spec.region, 32),
+        repo: exact(spec.repo, 200), branch: exact(spec.branch, 255),
+        kernel: exact(spec.kernel, 200)
       },
       state: STATES.indexOf(j.state) >= 0 ? j.state : "unknown",
-      detail: text(j.detail),
+      detail: line(j.detail),
       activity: number(j.activity),
       checked: number(j.checked),
       created: number(j.created)
     }
     if (job.id === "") continue
-    job.source = source(job)
+    job.source = source(job.kind, spec)
     jobs.push(job)
   }
-  return jobs
+  if (jobs.length <= MAX_JOBS) return jobs
+  // Finished jobs stay until someone clears them, and new ones are added at
+  // the end, so the ones to leave out are the oldest that are over.
+  return ordered(jobs, ["stalled", "running", "unknown", "failed", "done", "ended"]).slice(0, MAX_JOBS)
 }
 
 // Counts per state, plus the two the bar cares about.
@@ -99,12 +123,16 @@ function summary(jobs) {
   return counts
 }
 
+// In the order of these states, newest activity first within each.
+function ordered(jobs, states) {
+  return jobs.slice().sort(function(a, b) {
+    return (states.indexOf(a.state) - states.indexOf(b.state)) || (b.activity - a.activity)
+  })
+}
+
 // Problems first, then live jobs, then finished ones; newest activity first.
 function sorted(jobs) {
-  var rank = { stalled: 0, failed: 1, unknown: 2, running: 3, done: 4, ended: 5 }
-  return jobs.slice().sort(function(a, b) {
-    return (rank[a.state] - rank[b.state]) || (b.activity - a.activity)
-  })
+  return ordered(jobs, ["stalled", "failed", "unknown", "running", "done", "ended"])
 }
 
 function finishedIds(jobs) {
@@ -123,8 +151,11 @@ function ago(then, now) {
   return { key: "time.days", count: Math.floor(s / 86400) }
 }
 
+// Quotes for whatever shell a remote user logs in with. fish reads a backslash
+// inside single quotes as an escape and sh does not, so every backslash goes
+// outside them, where both read two as one.
 function shellQuote(value) {
-  return "'" + String(value).replace(/'/g, "'\\''") + "'"
+  return "'" + String(value).replace(/['\\]/g, "'\\$&'") + "'"
 }
 
 // A path for a remote shell, keeping a leading ~/ working.
@@ -140,9 +171,10 @@ function followCommand(job) {
   var s = job.spec
   if (job.kind === "local" && s.log.charAt(0) === "/")
     return ["xdg-terminal-exec", "less", "+F", s.log]
-  if (job.kind === "ssh" && s.host && s.host.charAt(0) !== "-")
-    return ["xdg-terminal-exec", "ssh", "-t", s.host, "f=" + remotePath(s.log) + "; tail -n 50 -f \"$f\""]
-  if (job.kind === "git" && /^[\w.-]+\/[\w.-]+$/.test(s.repo))
+  // No variable for the path: fish has no f=... to set one.
+  if (job.kind === "ssh" && s.host && s.log && s.host.charAt(0) !== "-")
+    return ["xdg-terminal-exec", "ssh", "-t", s.host, "tail -n 50 -f -- " + remotePath(s.log)]
+  if (job.kind === "git" && s.branch && /^[\w.-]+\/[\w.-]+$/.test(s.repo))
     return ["xdg-open", "https://github.com/" + s.repo + "/commits/" + encodeURIComponent(s.branch)]
   if (job.kind === "ec2" && /^i-[0-9a-f]+$/.test(s.instance)) {
     var region = /^[a-z0-9-]+$/.test(s.region) ? "?region=" + s.region : ""

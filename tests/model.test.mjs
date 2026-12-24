@@ -1,7 +1,10 @@
 // Tests the plugin's pure helpers. Run with: node --test tests/
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { spawn, spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 import vm from "node:vm"
 
 const source = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(".pragma library", "")
@@ -38,6 +41,60 @@ test("markup in a job stays text for the plain-text labels", () => {
   assert.equal(job.detail, evil)
 })
 
+test("text of many lines takes one line of the panel", () => {
+  // Agents start whole scripts: each of these lines made the row a line taller.
+  const [job] = Model.parseJobs(file([{
+    id: "a", name: "night\nrun", kind: "local", detail: "\tstep 1\r\n\u2028step\u00a02 \u001b\u0085",
+    spec: { command: "sh -c 'set -e\n  make\n\n  make check\n'" }
+  }]))
+  assert.deepEqual([job.name, job.detail, job.source], ["night run", "step 1 step 2", "sh -c 'set -e make make check '"])
+})
+
+test("a long list keeps the jobs that still matter", () => {
+  // Jobs are added at the end, and finished ones stay until someone clears them.
+  const old = (state) => Array.from({ length: 300 }, (_, i) => ({ id: `${state}${i}`, state, activity: i + 1 }))
+  const live = [{ id: "stuck", state: "stalled" }, { id: "train", state: "running" }, { id: "lost", state: "unknown" }]
+  const jobs = Model.parseJobs(file([live[0], ...old("failed"), ...old("done"), ...live.slice(1)]))
+  assert.equal(jobs.length, 200)
+  assert.deepEqual(jobs.filter((job) => !/\d/.test(job.id)).map((job) => job.id).sort(), ["lost", "stuck", "train"])
+  // Then the latest failures.
+  assert.equal(jobs.filter((job) => job.state === "failed").length, 197)
+  assert.ok(jobs.some((job) => job.id === "failed299"))
+  assert.ok(!jobs.some((job) => job.id === "failed0"))
+})
+
+test("a value too long to keep whole is never used cut short", () => {
+  const parse = (kind, spec) => Model.parseJobs(file([{ id: "a", kind, spec }]))[0]
+  const open = (kind, spec) => Model.followCommand(parse(kind, spec))
+  // Each of these cut short is another job, file, host or page. Paths may have 4096 bytes.
+  const long = "/" + "d/".repeat(2000) + "run.log"
+  assert.ok(open("local", { log: long })[3] === long, "the path of a local log was cut")
+  assert.ok(open("ssh", { host: "box", log: long })[4].endsWith("/run.log'"))
+  assert.equal(open("local", { log: "/" + "x".repeat(5000) }), null)
+  assert.equal(open("ssh", { host: "box", log: "/" + "x".repeat(5000) }), null)
+  assert.equal(open("ssh", { host: "h".repeat(300), log: "/a" }), null)
+  assert.equal(open("git", { repo: "o/" + "r".repeat(300), branch: "main" }), null)
+  assert.equal(open("git", { repo: "o/r", branch: "b".repeat(300) }), null)
+  assert.equal(open("ec2", { instance: "i-" + "0".repeat(100) }), null)
+  assert.equal(open("kaggle", { kernel: "me/" + "k".repeat(300) }), null)
+  assert.ok(open("ec2", { instance: "i-0abc", region: "r".repeat(100) })[1].includes("home#Instance"))
+  // What it watches is still shown.
+  assert.equal(parse("ssh", { host: "box", log: "/" + "x".repeat(5000) }).source.length, 4 + 300)
+
+  const ids = ["abcdef", "abcdef".repeat(8), "abcdef".repeat(8) + "x"]
+  assert.deepEqual(Model.parseJobs(file(ids.map((id) => ({ id })))).map((job) => job.id), ids)
+})
+
+test("a branch that is not proper text has no page, and opening it does not throw", () => {
+  const [job] = Model.parseJobs(file([{ id: "a", kind: "git", spec: { repo: "o/r", branch: "a\ud83d" } }]))
+  assert.equal(Model.followCommand(job), null)
+})
+
+test("a label is not cut inside a character", () => {
+  const [job] = Model.parseJobs(file([{ id: "a", name: "x" + "🚀".repeat(100), detail: "🚀".repeat(200) }]))
+  assert.deepEqual([job.name, job.detail], ["x" + "🚀".repeat(59), "🚀".repeat(150)])
+})
+
 test("problems sort first and the bar counts them", () => {
   const jobs = Model.parseJobs(file([
     { id: "a", state: "done", activity: 5 },
@@ -66,7 +123,7 @@ test("follow commands are argv lists that refuse odd input", () => {
   assert.equal(Model.followCommand(job("local", { log: "relative.log" })), null)
   assert.equal(Model.followCommand(job("ssh", { host: "-oProxyCommand=evil", log: "x" })), null)
   const ssh = Model.followCommand(job("ssh", { host: "box", log: "~/a 'b'.log" }))
-  assert.equal(ssh[4], `f="$HOME"/'a '\\''b'\\''.log'; tail -n 50 -f "$f"`)
+  assert.equal(ssh[4], `tail -n 50 -f -- "$HOME"/'a '\\''b'\\''.log'`)
   assert.equal(Model.followCommand(job("git", { repo: "o/r;rm -rf", branch: "main" })), null)
   assert.equal(Model.followCommand(job("git", { repo: "o/r", branch: "a/b" }))[1], "https://github.com/o/r/commits/a%2Fb")
   assert.equal(Model.followCommand(job("ec2", { instance: "i-0abc", region: "us-east-1" }))[1],
@@ -114,4 +171,104 @@ test("the version and the pinned install steps agree everywhere", () => {
   assert.ok(steps.includes(`--branch v${version} `), steps)
   assert.ok(read("README.md").includes(steps), "README has other install steps")
   assert.doesNotMatch(read("Panel.qml") + read("README.md"), /yay/)
+})
+
+// Runs a command as sshd does for a user whose login shell is `shell`, and
+// resolves to the first text it prints. tail -f never ends, so then it is killed.
+const firstOutput = (shell, command, home) => new Promise((resolve, reject) => {
+  const child = spawn(shell, ["-c", command], {
+    cwd: home, env: { HOME: home, PATH: process.env.PATH }, detached: true, stdio: ["ignore", "pipe", "pipe"]
+  })
+  let complaint = ""
+  child.stderr.on("data", (data) => complaint += data)
+  child.stdout.once("data", (data) => {
+    process.kill(-child.pid, "SIGKILL")
+    resolve(String(data))
+  })
+  child.once("error", reject)
+  child.once("close", (code) => reject(new Error(`${shell} exited with ${code}: ${complaint}`)))
+})
+
+for (const shell of ["sh", "fish"]) {
+  const missing = spawnSync(shell, ["-c", "true"]).error ? `${shell} is not installed` : false
+  test(`an ssh log is followed when the login shell is ${shell}`, { skip: missing }, async () => {
+    const home = mkdtempSync(join(tmpdir(), "deadbeat-"))
+    try {
+      const names = ["run.log", "a b.log", "it's.log", 'say "hi".log', "back\\slash.log", "two\\\\.log", "\\'.log",
+        "end\\", "$HOME `id` $(id).log", "*.log", "a;b&c|d.log", "नमस्ते.log", "-n.log", "~/deep/x.log", "~/it's \\'.log",
+        "~/~/x.log", home + "/full path.log"]
+      for (const log of names) {
+        const path = log.startsWith("/") ? log : join(home, log.replace(/^~\//, ""))
+        mkdirSync(dirname(path), { recursive: true })
+        writeFileSync(path, `this is ${log}\n`)
+        const [job] = Model.parseJobs(file([{ id: "a", kind: "ssh", spec: { host: "box", log } }]))
+        const command = Model.followCommand(job)
+        assert.deepEqual(command.slice(0, 4), ["xdg-terminal-exec", "ssh", "-t", "box"])
+        assert.equal(command.length, 5)
+        assert.equal(await firstOutput(shell, command[4], home), `this is ${log}\n`, log)
+      }
+    } finally {
+      rmSync(home, { recursive: true })
+    }
+  })
+}
+
+test("whatever is in the file, the jobs are typed, capped and safe to open", () => {
+  // mulberry32: the same numbers on every run.
+  let seed = 20261224
+  const random = () => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32
+  }
+  const below = (n) => Math.floor(random() * n)
+  const pick = (list) => list[below(list.length)]
+  const pieces = ["a", "/", "~/", "-", "'", "\\", '"', "$(id)", "\n", "\u0000", "\u001b[1m", "\u202e", "\u2028", "🚀", "\ud83d", "\ude80",
+    "%", "#", " ", "i-0abc", "o/r", "..", "x".repeat(299), "🚀".repeat(130)]
+  const words = () => Array.from({ length: random() < 0.6 ? 1 : below(6) }, () => pick(pieces)).join("")
+  const odd = [null, true, 0, -1, 1.5, 1e308, -1e308, [], ["a"], {}, { length: 3 }, "", "__proto__", "constructor", "toString"]
+  const value = () => (random() < 0.5 ? words() : pick(odd))
+  const object = (keys) => Object.fromEntries(keys.filter(() => random() < 0.8).map((key) => [key, value()]))
+  const job = () => {
+    if (random() < 0.05) return pick(odd)
+    const made = object(["id", "name", "kind", "state", "detail", "activity", "checked", "created", "spec"])
+    if (random() < 0.8) made.kind = pick(["local", "ssh", "ec2", "git", "kaggle"])
+    if (random() < 0.8) made.state = pick(["running", "stalled", "done", "failed", "ended", "unknown"])
+    if (random() < 0.8) made.spec = object(["command", "host", "log", "instance", "region", "repo", "branch", "kernel"])
+    return made
+  }
+  const limits = { id: 255, name: 120, kind: 16, state: 7, detail: 300, source: 601 }
+  let opened = 0
+  for (let round = 0; round < 1500; round++) {
+    let raw = file(Array.from({ length: random() < 0.02 ? 250 : below(8) }, job)).replace(/1e\+308/g, () => pick(["1e308", "1e999"]))
+    if (random() < 0.2) raw = raw.slice(0, below(raw.length))
+    const jobs = Model.parseJobs(raw)
+    assert.ok(jobs.length <= 200)
+    for (const job of jobs) {
+      for (const [key, limit] of Object.entries(limits)) {
+        assert.equal(typeof job[key], "string", key)
+        assert.ok(job[key].length <= limit, `${key} has ${job[key].length} characters`)
+        if (key !== "id") assert.doesNotMatch(job[key], /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/, key)
+      }
+      assert.ok(job.id !== "")
+      for (const key of ["activity", "checked", "created"]) assert.ok(Number.isInteger(job[key]), key)
+      for (const text of Object.values(job.spec)) assert.equal(typeof text, "string")
+      const command = Model.followCommand(job)
+      if (command === null) continue
+      opened++
+      assert.ok(command.every((word) => typeof word === "string" && word.isWellFormed()), String(command))
+      if (command[0] === "xdg-open") {
+        assert.equal(command.length, 2)
+        assert.match(new URL(command[1]).host, /^(github\.com|console\.aws\.amazon\.com|www\.kaggle\.com)$/)
+      } else {
+        assert.ok(command[1] === "less" ? command[3].startsWith("/") : command[1] === "ssh" && !command[3].startsWith("-"), String(command))
+      }
+    }
+    assert.deepEqual(Model.sorted(jobs).map((job) => job.id).sort(), jobs.map((job) => job.id).sort())
+    const { attention, total, checked, ...counts } = Model.summary(jobs)
+    assert.equal(total, jobs.length)
+    assert.equal(Object.values(counts).reduce((sum, count) => sum + count), total)
+  }
+  assert.ok(opened > 50, `only ${opened} jobs could be opened`)
 })

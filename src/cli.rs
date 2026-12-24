@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::ops::RangeInclusive;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -68,6 +70,19 @@ impl Options {
         }
     }
 
+    /// Fails on an option that `command` would ignore, and on a command after
+    /// -- for any but run.
+    fn takes(&self, command: &str, options: &[&str]) -> Result<(), String> {
+        let given = |option: &&str| self.values.contains_key(&option[2..]);
+        if let Some(option) = VALUED.into_iter().filter(given).find(|option| !options.contains(option)) {
+            return Err(format!("{option} does not apply to {command}; see deadbeat help"));
+        }
+        if command != "run" && !self.command.is_empty() {
+            return Err("only run takes a command after --".into());
+        }
+        Ok(())
+    }
+
     /// Fails on a word after the first `count`: one the command would ignore
     /// is most often a value without its quotes, or a second ID.
     fn at_most(&self, count: usize) -> Result<(), String> {
@@ -125,44 +140,73 @@ fn say(text: &str) -> Result<(), String> {
     }
 }
 
-fn terminal_text(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\x1b' {
-            i += 1;
-            if chars.get(i) == Some(&'[') {
-                i += 1;
-                while i < chars.len() {
-                    let final_byte = chars[i];
-                    i += 1;
-                    if ('@'..='~').contains(&final_byte) {
-                        break;
-                    }
-                }
-            } else if chars.get(i) == Some(&']') {
-                i += 1;
-                while i < chars.len() {
-                    if chars[i] == '\x07' {
-                        i += 1;
-                        break;
-                    }
-                    if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'\\') {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-            } else if i < chars.len() {
-                i += 1;
+/// Prints one line to stderr. Nobody reading it is no reason to stop: a check
+/// may still have notifications to send.
+pub fn complain(message: &str) {
+    let _ = writeln!(io::stderr(), "deadbeat: {}", terminal_text(message));
+}
+
+/// Text from a job as it is safe to print: without escape sequences, which can
+/// move the cursor or set the title, other control characters, and those that
+/// show the text around them in another order. A sequence without its end
+/// takes nothing else with it.
+pub(crate) fn terminal_text(text: &str) -> String {
+    /// Drops the characters in a range from the start of some text.
+    fn past(text: &str, range: RangeInclusive<char>) -> &str {
+        text.trim_start_matches(|c| range.contains(&c))
+    }
+    /// Drops one such character, if it is there.
+    fn past_one(text: &str, range: RangeInclusive<char>) -> &str {
+        text.strip_prefix(|c| range.contains(&c)).unwrap_or(text)
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        // What an escape starts is told by the character after it, or by one
+        // control character that stands for the two.
+        let escape = match c {
+            // One space for a run of these, so a script's lines stay apart.
+            '\t' | '\n' | '\r' => {
+                rest = rest.trim_start_matches(['\t', '\n', '\r']);
+                out.push(' ');
+                continue;
             }
-            continue;
+            '\x1b' => {
+                let next = rest.chars().next().filter(|next| (' '..='~').contains(next));
+                rest = &rest[next.map_or(0, char::len_utf8)..];
+                next
+            }
+            '\u{80}'..='\u{9f}' => char::from_u32(u32::from(c) - 0x40),
+            _ => None,
+        };
+        match escape {
+            // Colours and cursor moves.
+            Some('[') => {
+                rest = past(past(rest, '0'..='?'), ' '..='/');
+                rest = past_one(rest, '@'..='~');
+            }
+            // A title, a link or an image, up to a BEL or the next escape.
+            // Those are dropped in their turn.
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                if let Some(end) = rest.find(['\x07', '\x1b', '\u{9c}']) {
+                    rest = &rest[end..];
+                }
+            }
+            // A character set, say.
+            Some(' '..='/') => {
+                rest = past(rest, ' '..='/');
+                rest = past_one(rest, '0'..='~');
+            }
+            Some(_) => {}
+            None => {
+                let reorders = matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+                if !c.is_control() && !reorders {
+                    out.push(c);
+                }
+            }
         }
-        if !chars[i].is_control() {
-            out.push(chars[i]);
-        }
-        i += 1;
     }
     out
 }
@@ -210,6 +254,7 @@ fn add(o: &Options) -> Result<(), String> {
     let mut job = Job { kind: o.positional.get(1).cloned().unwrap_or_default(), ..Job::default() };
     match job.kind.as_str() {
         "ssh" => {
+            o.takes("add ssh", &["--name", "--host", "--log", "--pid", "--stall"])?;
             if o.value("host").is_empty() || o.value("log").is_empty() {
                 return Err("add ssh needs --host and --log".into());
             }
@@ -220,6 +265,7 @@ fn add(o: &Options) -> Result<(), String> {
             }
         }
         "ec2" => {
+            o.takes("add ec2", &["--name", "--instance", "--region"])?;
             if o.value("instance").is_empty() {
                 return Err("add ec2 needs --instance".into());
             }
@@ -229,6 +275,7 @@ fn add(o: &Options) -> Result<(), String> {
             }
         }
         "git" => {
+            o.takes("add git", &["--name", "--repo", "--branch", "--stall"])?;
             if !owner_and_name(o.value("repo")) {
                 return Err("add git needs --repo OWNER/REPO".into());
             }
@@ -237,6 +284,7 @@ fn add(o: &Options) -> Result<(), String> {
             job.stall_minutes = 180;
         }
         "kaggle" => {
+            o.takes("add kaggle", &["--name", "--kernel", "--output", "--kaggle"])?;
             let kernel = o.value("kernel");
             if !owner_and_name(kernel) {
                 return Err("add kaggle needs --kernel OWNER/SLUG, as in kaggle.com/code/OWNER/SLUG".into());
@@ -267,7 +315,7 @@ fn add(o: &Options) -> Result<(), String> {
     if o.json {
         print_json(&job_json(&job))
     } else {
-        say(&format!("Watching {} as {}\n", job.name, job.id))
+        say(&format!("Watching {} as {}\n", terminal_text(&job.name), job.id))
     }
 }
 
@@ -291,6 +339,7 @@ fn utf8(path: &Path) -> Result<String, String> {
 /// PATH rarely has the virtualenv that holds it: --kaggle if given, else
 /// kaggle on PATH, else ./.venv/bin/kaggle.
 fn kaggle_cli(given: Option<&str>) -> Result<String, String> {
+    let runs = |path: &PathBuf| fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     let found = match given {
         Some(path) => Some(absolute(path)?),
         None => std::env::var_os("PATH")
@@ -298,7 +347,7 @@ fn kaggle_cli(given: Option<&str>) -> Result<String, String> {
             .flat_map(std::env::split_paths)
             .map(|dir| dir.join("kaggle"))
             .chain(std::path::absolute(".venv/bin/kaggle").ok())
-            .find(|path| path.is_file()),
+            .find(runs),
     };
     match found {
         // A relative PATH entry such as . gives a relative path, which the
@@ -322,6 +371,7 @@ fn display_command(command: &[String]) -> String {
 }
 
 fn run(o: &Options) -> Result<(), String> {
+    o.takes("run", &["--name", "--stall"])?;
     let first = o.command.first().ok_or("nothing to run; put the command after --")?;
     o.at_most(1)?;
     let name = o.values.get("name").filter(|name| !name.is_empty()).unwrap_or(first);
@@ -330,7 +380,8 @@ fn run(o: &Options) -> Result<(), String> {
     if o.json {
         print_json(&job_json(&job))
     } else {
-        say(&format!("Started {} as {} (pid {})\nLog: {}\n", job.name, job.id, job.number("pid"), job.text("log")))
+        let [name, log] = [&job.name, job.text("log")].map(terminal_text);
+        say(&format!("Started {name} as {} (pid {})\nLog: {log}\n", job.id, job.number("pid")))
     }
 }
 
@@ -392,7 +443,7 @@ pub fn start(
             Ok(())
         });
     }
-    let child = shell.spawn().map_err(|e| format!("could not start timeout: {e}"))?;
+    let mut child = shell.spawn().map_err(|e| format!("could not start timeout: {e}"))?;
     let pid = i64::from(child.id());
     // A signal between the trap and the subshell would be lost, and the
     // command would start all the same. The subshell opens the log once it has
@@ -428,8 +479,18 @@ pub fn start(
     };
     if let Err(message) = store.update(|jobs| jobs.push(job.clone())) {
         // Unwatched, nobody would hear about it; stop it rather than leave it.
-        // SAFETY: kill has no memory effects; -pid is the job's own session.
-        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
+        // SAFETY: kill has no memory effects; -pid is the job's own session,
+        // and nothing else can have that pid before the child is waited for.
+        let signal = |signal| unsafe { libc::kill(-(pid as libc::pid_t), signal) };
+        signal(libc::SIGTERM);
+        // Two seconds to clean up, for a command that does not just stop.
+        for _ in 0..200 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return Err(message);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        signal(libc::SIGKILL);
         return Err(message);
     }
     Ok(job)
@@ -450,11 +511,13 @@ fn unused_id(jobs: &[Job], logs: &Path, mut next: impl FnMut() -> String) -> Str
 }
 
 fn list(o: &Options) -> Result<(), String> {
+    o.takes("list", &[])?;
     o.at_most(1)?;
     print_jobs(&Store::open().read()?, o.json)
 }
 
 fn check(o: &Options) -> Result<(), String> {
+    o.takes("check", &[])?;
     o.at_most(1)?;
     let store = Store::open();
     let results = check::probe_all(store.read()?, &System);
@@ -463,6 +526,7 @@ fn check(o: &Options) -> Result<(), String> {
 }
 
 fn remove(o: &Options) -> Result<(), String> {
+    o.takes("remove", &[])?;
     let id = o.positional.get(1).ok_or("which job? deadbeat remove ID")?;
     o.at_most(2)?;
     let found = Store::open().update(|jobs| {
@@ -476,11 +540,12 @@ fn remove(o: &Options) -> Result<(), String> {
     if o.json {
         print_json(&json!({"removed": id}))
     } else {
-        say(&format!("Stopped watching {id}\n"))
+        say(&format!("Stopped watching {}\n", terminal_text(id)))
     }
 }
 
 fn install_skill(o: &Options) -> Result<(), String> {
+    o.takes("skill install", &[])?;
     o.at_most(2)?;
     let root = std::env::var_os("DEADBEAT_SKILL_DIR")
         .filter(|dir| !dir.is_empty())
@@ -492,7 +557,7 @@ fn install_skill(o: &Options) -> Result<(), String> {
     if o.json {
         print_json(&json!({"installed": path.to_string_lossy()}))
     } else {
-        say(&format!("Installed {}\n", path.display()))
+        say(&format!("Installed {}\n", terminal_text(&path.to_string_lossy())))
     }
 }
 
@@ -503,7 +568,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
     match o.positional.first().map(String::as_str) {
         None => {
-            eprint!("{USAGE}");
+            let _ = io::stderr().write_all(USAGE.as_bytes());
             Err(String::new())
         }
         Some("help") => say(USAGE),
@@ -527,11 +592,15 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
 /// Runs one command line, without the program's name.
 pub fn main(args: &[String]) -> ExitCode {
+    // A parent that ignores SIGCHLD passes that on, and then no probe or
+    // notify-send could be waited for: every one would count as failed.
+    // SAFETY: the default action runs no code of ours.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     match dispatch(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             if !message.is_empty() {
-                eprintln!("deadbeat: {message}");
+                complain(&message);
             }
             ExitCode::FAILURE
         }
@@ -540,7 +609,6 @@ pub fn main(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
     use super::*;
@@ -617,7 +685,66 @@ mod tests {
 
     #[test]
     fn terminal_text_removes_control_characters() {
-        assert_eq!(terminal_text("safe\x1b[31mred\x07\tline\nnext"), "saferedlinenext");
+        assert_eq!(terminal_text("safe\x1b[31mred\x07\tline\nnext"), "safered line next");
+    }
+
+    #[test]
+    fn terminal_text_keeps_words_apart() {
+        for (text, shown) in [
+            ("sh -c 'set -e\n\tmake\r\n'", "sh -c 'set -e make '"),
+            ("Add\tthe loader", "Add the loader"),
+            ("epoch 1\x1b[K\n\x1b[1mepoch 2", "epoch 1 epoch 2"),
+        ] {
+            assert_eq!(terminal_text(text), shown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_text_keeps_what_follows_a_broken_sequence() {
+        for (text, shown) in [
+            // Cut short, as a detail is after 200 characters.
+            ("epoch 3 \x1b[31", "epoch 3 "),
+            ("epoch 3 \x1b", "epoch 3 "),
+            ("a\x1b[31नमस्ते duniya", "aनमस्ते duniya"),
+            ("a\x1b[\x1b[1mbold", "abold"),
+            ("a\x1béb", "aéb"),
+            // No terminator, so what follows is as likely the text as a title.
+            ("\x1b]0;title and the rest", "0;title and the rest"),
+            ("\u{9d}0;title and the rest", "0;title and the rest"),
+        ] {
+            assert_eq!(terminal_text(text), shown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_text_drops_whole_sequences() {
+        for (text, shown) in [
+            ("\x1b[1;38:5:9mred\x1b[0m", "red"),
+            ("\x1b[?25l\x1b[2 qon", "on"),
+            // tput sgr0 switches the character set first.
+            ("a\x1b(B\x1b[mb", "ab"),
+            ("a\x1b7b\x1b8", "ab"),
+            ("a\x1b]0;title\x07b", "ab"),
+            ("a\x1b]8;;http://x\x1b\\b\x1b]8;;\x1b\\", "ab"),
+            ("a\x1bPq#0\x1b\\b", "ab"),
+            // The same with the one-character introducers and terminator.
+            ("a\u{9b}31mb", "ab"),
+            ("a\u{9d}0;title\u{9c}b", "ab"),
+            ("a\x1b]0;title\u{9c}b", "ab"),
+            ("a\u{90}q#0\x1b\\b", "ab"),
+        ] {
+            assert_eq!(terminal_text(text), shown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_text_keeps_every_script_but_no_reordering() {
+        // Shown as "(box:x)  done" on a terminal that reorders text.
+        assert_eq!(terminal_text("\u{202e}enod\u{202c} \u{2067}x\u{2069}"), "enod x");
+        // Joiners and direction marks belong to the text in these.
+        for text in ["क्‍ष र्‌क नमस्ते", "שלום\u{200f}! עולם", "سلام دنیا می‌خواهم", "naïve 日本語 👩‍🔬 — ½"] {
+            assert_eq!(terminal_text(text), text);
+        }
     }
 
     #[test]
@@ -795,6 +922,32 @@ mod tests {
         wait_until("the command stopping", || probe::start_ticks(pid().unwrap()).is_empty());
     }
 
+    #[test]
+    fn a_job_that_cannot_be_saved_is_stopped_even_if_it_ignores_being_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state"));
+        let pid_file = dir.path().join("pid");
+        let pid = || fs::read_to_string(&pid_file).ok().and_then(|text| text.strip_suffix('\n')?.parse::<i64>().ok());
+        let clock = Hook(|| {
+            wait_until("the command's pid", || pid().is_some());
+            fs::write(store.path(), "{").unwrap();
+            5000
+        });
+        let command = strings(&["sh", "-c", "trap '' HUP TERM; echo $$ > pid; exec sleep 30"]);
+        assert!(message(start(&store, "x", &command, dir.path(), 20, &clock)).contains("is damaged"));
+        let pid = pid().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !probe::start_ticks(pid).is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let stopped = probe::start_ticks(pid).is_empty();
+        if !stopped {
+            // SAFETY: kill has no memory effects; this is the command above.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(stopped, "it runs on, and nobody watches it");
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
@@ -828,6 +981,24 @@ mod tests {
                 if let Err(message) = parse(&args) {
                     prop_assert!(!message.is_empty());
                 }
+            }
+
+            #[test]
+            fn terminal_text_never_reaches_past_its_own_letters(
+                text in prop_oneof![
+                    any::<String>(),
+                    "[\x1b\x07\n\u{80}-\u{9f}\u{202a}-\u{202e}\u{2066}-\u{2069}\\[\\]P(;0-9mé\\\\ ]{0,24}",
+                ],
+                plain in "[^\\p{C}]{0,12}",
+            ) {
+                let shown = terminal_text(&text);
+                let reorders = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+                prop_assert!(!shown.chars().any(|c| c.is_control() || reorders(c)), "{:?}", shown);
+                // What is left holds nothing more to drop.
+                prop_assert_eq!(terminal_text(&shown), &shown[..]);
+                // Plain text comes through whole, also ahead of anything else.
+                prop_assert_eq!(terminal_text(&plain), &plain[..]);
+                prop_assert_eq!(terminal_text(&(plain.clone() + &text)), plain + &shown);
             }
 
             #[test]

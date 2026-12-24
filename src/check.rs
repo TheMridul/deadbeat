@@ -1,18 +1,23 @@
 //! Checking every job at once, and the notifications that come out of it.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::cli::{complain, terminal_text};
 use crate::clock::Clock;
 use crate::probe;
 use crate::store::{Job, Store};
 
 const ALERTS: [&str; 4] = ["stalled", "done", "failed", "ended"];
 const MAX_REMOTE_OUTPUT: usize = 64 * 1024;
+/// How long a probe's output may stay open once the probe has exited.
+const LEFTOVER_WAIT: Duration = Duration::from_millis(500);
 
 fn bounded_output(input: &[u8], limit: usize) -> Vec<u8> {
     input.iter().take(limit).copied().collect()
@@ -52,21 +57,63 @@ fn run(command: &probe::Command) -> (i32, Vec<u8>, Vec<u8>) {
     run_within(command, Duration::from_secs(60), Duration::from_secs(10))
 }
 
-fn read_bounded(mut pipe: impl Read, limit: usize) -> Vec<u8> {
-    let mut out = Vec::new();
+/// Which end of an output to keep when there is too much of it.
+#[derive(Clone, Copy)]
+enum Keep {
+    First,
+    Last,
+}
+
+/// Reads a pipe to its end, keeping at most `limit` bytes of it in `kept`.
+fn read_bounded(mut pipe: impl Read, limit: usize, keep: Keep, kept: &Mutex<Vec<u8>>) {
     let mut chunk = [0u8; 8192];
     loop {
         match pipe.read(&mut chunk) {
-            Ok(0) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Ok(0) | Err(_) => break,
             Ok(read) => {
-                if out.len() < limit {
-                    out.extend_from_slice(&chunk[..read.min(limit - out.len())]);
+                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                match keep {
+                    Keep::First => {
+                        let room = limit.saturating_sub(kept.len());
+                        kept.extend(bounded_output(&chunk[..read], room));
+                    }
+                    Keep::Last => {
+                        kept.extend(&chunk[..read]);
+                        let extra = kept.len().saturating_sub(limit);
+                        kept.drain(..extra);
+                    }
                 }
             }
-            Err(_) => break,
         }
     }
-    out
+}
+
+/// One of a probe's outputs, read on a thread of its own so that a full pipe
+/// never holds the probe up.
+struct Output {
+    kept: Arc<Mutex<Vec<u8>>>,
+    /// disconnected once the thread has read everything
+    reading: Receiver<()>,
+}
+
+impl Output {
+    fn read(pipe: impl Read + Send + 'static, keep: Keep) -> Self {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let (done, reading) = mpsc::channel();
+        let into = Arc::clone(&kept);
+        thread::spawn(move || {
+            let _done: Sender<()> = done;
+            read_bounded(pipe, MAX_REMOTE_OUTPUT, keep, &into);
+        });
+        Output { kept, reading }
+    }
+
+    /// What was read, waiting for the rest until `deadline` at the latest.
+    fn take(self, deadline: Instant) -> Vec<u8> {
+        let _ = self.reading.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        std::mem::take(&mut *self.kept.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 /// Runs a probe, asks it to stop after `limit`, and kills it once a further
@@ -89,6 +136,7 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // SAFETY: setsid is async-signal-safe, which is all pre_exec requires.
     unsafe {
         process.pre_exec(|| {
             libc::setsid();
@@ -97,47 +145,41 @@ fn run_within(command: &probe::Command, limit: Duration, grace: Duration) -> (i3
     }
     match process.spawn() {
         Ok(mut child) => {
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let out_thread = stdout.map(|pipe| thread::spawn(move || read_bounded(pipe, MAX_REMOTE_OUTPUT)));
-            let err_thread = stderr.map(|pipe| thread::spawn(move || read_bounded(pipe, MAX_REMOTE_OUTPUT)));
+            // An answer comes first on stdout. On stderr the last line says why
+            // the check failed, whatever was printed before it.
+            let stdout = child.stdout.take().map(|pipe| Output::read(pipe, Keep::First));
+            let stderr = child.stderr.take().map(|pipe| Output::read(pipe, Keep::Last));
             let status = loop {
                 match child.try_wait() {
-                    Ok(Some(status)) => break status,
+                    Ok(Some(status)) => break Ok(status),
                     Ok(None) if started.elapsed() < limit + grace + Duration::from_secs(1) => {
                         thread::sleep(Duration::from_millis(10));
                     }
                     Ok(None) => {
                         // SAFETY: pid is a child started just above and > 1.
                         unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-                        break match child.wait() {
-                            Ok(status) => status,
-                            Err(_) => return (255, Vec::new(), b"probe crashed".to_vec()),
-                        };
+                        break child.wait();
                     }
-                    Err(_) => break match child.wait() {
-                        Ok(status) => status,
-                        Err(_) => return (255, Vec::new(), b"probe crashed".to_vec()),
-                    },
+                    Err(_) => break child.wait(),
                 }
             };
-            let output = bounded_output(
-                &out_thread.map_or(Vec::new(), |thread| thread.join().unwrap_or_default()),
-                MAX_REMOTE_OUTPUT,
-            );
-            let error = bounded_output(
-                &err_thread.map_or(Vec::new(), |thread| thread.join().unwrap_or_default()),
-                MAX_REMOTE_OUTPUT,
-            );
+            let Ok(status) = status else { return (255, Vec::new(), b"probe crashed".to_vec()) };
+            let took = started.elapsed();
+            // Something the probe left running, such as ssh's ControlPersist
+            // master, may hold the pipes open for hours. What the probe itself
+            // wrote is in them by now, so the wait for their end is short.
+            let deadline = Instant::now() + LEFTOVER_WAIT;
+            let [output, error] = [stdout, stderr].map(|out| out.map_or(Vec::new(), |out| out.take(deadline)));
             // timeout(1) kills its whole group, itself included, so then it
             // has no exit code to give. It exits 137 if the probe was gone
             // before it could. Only the time tells either from a probe that
             // something else killed.
             let killed = status.signal() == Some(libc::SIGKILL) || status.code() == Some(137);
-            let code = if killed && started.elapsed() >= limit { 124 } else { status.code().unwrap_or(255) };
+            let code = if killed && took >= limit { 124 } else { status.code().unwrap_or(255) };
             let err = match code {
                 124 => format!("Timed out after {} seconds", limit.as_secs_f64()).into_bytes(),
-                127 => format!("{} not found", command.program).into_bytes(),
+                // Only timeout(1) saying so means the probe itself is missing.
+                127 if error.starts_with(b"timeout: ") => format!("{} not found", command.program).into_bytes(),
                 _ => error,
             };
             (code, output, err)
@@ -221,7 +263,7 @@ pub fn record(store: &Store, results: &[Job], clock: &impl Clock) -> Result<(), 
                 .map_err(|e| format!("cannot create {dir}: {e}"))
                 .and_then(|()| crate::cli::start(store, &name, &command, Path::new(&dir), 60, clock));
             if let Err(message) = started {
-                eprintln!("deadbeat: cannot fetch the output of {}: {message}", job.name);
+                complain(&format!("cannot fetch the output of {}: {message}", job.name));
             }
         }
     }
@@ -262,9 +304,11 @@ pub fn title(job: &Job) -> String {
 
 /// notify-send's arguments. The -- matters: a log line such as "--- epoch 3"
 /// or "--help" is otherwise read as an option, and the notification is lost.
+/// So it is with a NUL, which no argument can hold.
 fn notify_args(job: &Job) -> Vec<String> {
     let urgency = if job.state == "failed" || job.state == "stalled" { "critical" } else { "normal" };
-    ["-a", "Deadbeat", "-i", "deadbeat", "-u", urgency, "--", &title(job), &job.detail].map(String::from).to_vec()
+    let [title, detail] = [&title(job), &job.detail].map(|text| terminal_text(text));
+    ["-a", "Deadbeat", "-i", "deadbeat", "-u", urgency, "--", &title, &detail].map(String::from).to_vec()
 }
 
 /// Whether the notification was shown.
@@ -282,11 +326,11 @@ fn notify(job: &Job) -> bool {
     // out; --json output on stdout stays clean.
     match status {
         Ok(status) if status.success() => {
-            eprintln!("deadbeat: notified \"{}\"", title(job));
+            complain(&format!("notified \"{}\"", title(job)));
             return true;
         }
-        Ok(status) => eprintln!("deadbeat: notify-send failed ({status}) for \"{}\"; will retry", title(job)),
-        Err(e) => eprintln!("deadbeat: cannot run notify-send ({e}) for \"{}\"; will retry", title(job)),
+        Ok(status) => complain(&format!("notify-send failed ({status}) for \"{}\"; will retry", title(job))),
+        Err(e) => complain(&format!("cannot run notify-send ({e}) for \"{}\"; will retry", title(job))),
     }
     false
 }
@@ -532,6 +576,95 @@ mod tests {
         let hangs = script("trap 'kill -KILL $$' TERM; while :; do sleep 0.01; done");
         let (code, _, err) = text(run_within(&hangs, Duration::from_millis(500), Duration::from_secs(30)));
         assert_eq!((code, err.as_str()), (124, "Timed out after 0.5 seconds"));
+    }
+
+    /// Kills the process whose pid ends some output, and returns the rest.
+    fn kill_the_one_left_behind(out: &str) -> &str {
+        let (rest, pid) = out.trim_end().rsplit_once('\n').expect("a pid on the last line");
+        let pid: libc::pid_t = pid.parse().unwrap();
+        assert!(pid > 1);
+        // SAFETY: kill has no memory effects; the pid is that of a sleep the
+        // probe just started, which nothing else ends.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "already gone");
+        rest
+    }
+
+    #[test]
+    fn a_process_the_probe_leaves_behind_does_not_hold_up_the_check() {
+        // As ssh with ControlPersist does: the master outlives the command, in
+        // a session of its own, with the same stdout and stderr.
+        let started = Instant::now();
+        let (code, out, err) = sh("echo hi; echo why >&2; setsid sleep 8 & echo $!; exit 3");
+        let took = started.elapsed();
+        assert_eq!((code, kill_the_one_left_behind(&out), err.as_str()), (3, "hi", "why\n"));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn an_interrupted_read_is_not_the_end_of_the_output() {
+        /// Answers each read with the next of these.
+        struct Answers(Vec<std::io::Result<&'static [u8]>>);
+        impl Read for Answers {
+            fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let bytes = self.0.remove(0)?;
+                into[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        let error = |kind: ErrorKind| Err(std::io::Error::from(kind));
+        let kept = Mutex::new(Vec::new());
+        let interrupted = Answers(vec![Ok(b"one "), error(ErrorKind::Interrupted), Ok(b"two")]);
+        read_bounded(interrupted, 100, Keep::First, &kept);
+        assert_eq!(kept.into_inner().unwrap(), b"one two");
+        // Any other error will not go away by itself.
+        let kept = Mutex::new(Vec::new());
+        read_bounded(Answers(vec![Ok(b"one "), error(ErrorKind::Other), Ok(b"two")]), 100, Keep::First, &kept);
+        assert_eq!(kept.into_inner().unwrap(), b"one ");
+    }
+
+    #[test]
+    fn a_probe_that_prints_without_end_is_read_to_its_end() {
+        // Far more than is kept, or than a pipe holds, on both streams.
+        let noise = "head -c 1000000 /dev/zero | tr '\\0' x";
+        let (code, out, err) = sh(&format!("echo first; {noise}; {{ {noise}; echo; echo why; }} >&2; exit 3"));
+        assert_eq!((code, out.len(), err.len()), (3, MAX_REMOTE_OUTPUT, MAX_REMOTE_OUTPUT));
+        // The answer is at the start of stdout, but the reason a check failed
+        // is the last line of stderr.
+        assert!(out.starts_with("first\n"), "{:?}", &out[..20]);
+        assert_eq!(probe::error_text(err.as_bytes(), code, true), "why");
+    }
+
+    #[test]
+    fn a_probe_that_outlives_its_time_leaves_nothing_running() {
+        // The last one also stops timeout(1), which then cannot kill anything.
+        for before in ["", "trap '' TERM; ", "kill -STOP $PPID; "] {
+            let hangs = script(&format!("echo $PPID $$; {before}sleep 60 & echo $!; wait; sleep 60"));
+            let started = Instant::now();
+            let (code, out, err) = text(run_within(&hangs, Duration::from_millis(300), Duration::from_millis(200)));
+            assert_eq!((code, err.as_str()), (124, "Timed out after 0.3 seconds"), "{before:?}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{before:?}");
+            let pids: Vec<i64> = out.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+            assert_eq!(pids.len(), 3, "{out}");
+            // Its parent is this process, which has to have reaped it.
+            assert!(!Path::new(&format!("/proc/{}", pids[0])).exists(), "{before:?}");
+            for pid in pids {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !probe::start_ticks(pid).is_empty() {
+                    assert!(Instant::now() < deadline, "{before:?}: {pid} still runs");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_that_could_not_find_another_says_which() {
+        // The kaggle CLI may be a wrapper script, and a host may have no sh.
+        assert_eq!(sh("echo 'sh: python9: not found' >&2; exit 127"), (127, String::new(), "sh: python9: not found\n".into()));
+        assert_eq!(sh("exit 127").2, "");
     }
 
     #[test]

@@ -587,6 +587,226 @@ fn a_job_that_ends_between_two_checks_in_one_second_is_announced_once() {
     assert_eq!(machine.check(), NOTHING);
 }
 
+#[test]
+fn a_job_whose_log_is_deleted_is_still_followed_to_its_end() {
+    let machine = Machine::new();
+    let train = machine.start("train");
+    train.says("epoch 1");
+    fs::remove_file(train.job.text("log")).unwrap();
+    assert_eq!(machine.check(), NOTHING);
+    // What it writes now goes to a file without a name.
+    train.order("epoch 2");
+    train.exits(3);
+    assert_eq!(machine.check(), ["train failed"]);
+    assert_eq!(train.detail(), "Exit code 3");
+}
+
+#[test]
+fn a_log_that_is_deleted_does_not_make_its_job_stall_early() {
+    let machine = Machine::new();
+    let train = machine.start("train");
+    machine.clock.pass(5 * HOUR);
+    train.says("epoch 40");
+    assert_eq!(machine.check(), NOTHING);
+
+    // Someone tidies up, or logrotate renames it. The job wrote a minute ago.
+    machine.clock.pass(MINUTE);
+    fs::remove_file(train.job.text("log")).unwrap();
+    assert_eq!(machine.check(), NOTHING);
+    assert_eq!(train.state(), "running");
+    machine.clock.pass(19 * MINUTE + 1);
+    assert_eq!(machine.check(), ["train stalled"]);
+}
+
+#[test]
+fn a_log_that_is_copied_and_emptied_goes_on() {
+    let machine = Machine::new();
+    let train = machine.start("train");
+    train.says("epoch 1");
+    machine.clock.pass(15 * MINUTE);
+    // logrotate's copytruncate. The job goes on writing where it was, which
+    // leaves a gap of NULs before its next line.
+    File::options().write(true).open(train.job.text("log")).unwrap().set_len(0).unwrap();
+    train.date_log(machine.clock.now());
+    assert_eq!(machine.check(), NOTHING);
+    assert_eq!((train.state(), train.detail()), ("running".into(), String::new()));
+
+    train.says("epoch 2");
+    assert_eq!(fs::read(train.job.text("log")).unwrap(), b"\0\0\0\0\0\0\0\0epoch 2\n");
+    machine.clock.pass(20 * MINUTE);
+    assert_eq!(machine.check(), NOTHING);
+    assert_eq!((train.state(), train.detail()), ("running".into(), "epoch 2".into()));
+    machine.clock.pass(1);
+    assert_eq!(machine.check(), ["train stalled"]);
+}
+
+#[test]
+fn a_log_dated_in_the_future_delays_a_stall_but_does_not_prevent_it() {
+    let machine = Machine::new();
+    let train = machine.start("train");
+    // Written while the clock was an hour fast, and then the job hung.
+    train.date_log(machine.clock.now() + HOUR);
+    assert_eq!(machine.check(), NOTHING);
+    assert_eq!(train.state(), "running");
+    machine.clock.pass(HOUR + 20 * MINUTE + 1);
+    assert_eq!(machine.check(), ["train stalled"]);
+    machine.clock.pass(DAY);
+    assert_eq!(machine.check(), NOTHING);
+
+    // One that goes on writing is right again with its next line.
+    let eval = machine.start("eval");
+    eval.date_log(machine.clock.now() + 365 * DAY);
+    assert_eq!(machine.check(), NOTHING);
+    eval.says("back on time");
+    machine.clock.pass(20 * MINUTE + 1);
+    assert_eq!(machine.check(), ["eval stalled"]);
+}
+
+#[test]
+fn a_job_that_comes_back_before_a_suspend_gets_its_whole_stall_time_again() {
+    let machine = Machine::new();
+    let train = machine.start("train");
+    machine.clock.pass(21 * MINUTE);
+    assert_eq!(machine.check(), ["train stalled"]);
+
+    // The new line and the nap both come between two checks.
+    train.says("epoch 2");
+    machine.clock.pass(5 * MINUTE);
+    machine.clock.suspend(8 * HOUR);
+    machine.clock.pass(5 * MINUTE);
+    assert_eq!(machine.check(), NOTHING);
+    assert_eq!(train.state(), "running");
+    machine.clock.suspend(8 * HOUR);
+    machine.clock.pass(10 * MINUTE);
+    assert_eq!(machine.check(), NOTHING);
+    machine.clock.pass(1);
+    assert_eq!(machine.check(), ["train stalled"]);
+}
+
+#[test]
+fn many_jobs_with_every_kind_of_end_are_each_announced_once() {
+    let machine = Machine::new();
+    let jobs: Vec<Worker> = (0..30).map(|n| machine.start(&format!("job{n}"))).collect();
+    assert_eq!(machine.check(), NOTHING);
+
+    machine.clock.pass(21 * MINUTE);
+    let mut expected = Vec::new();
+    for (n, job) in jobs.iter().enumerate() {
+        let state = match n % 5 {
+            0 => {
+                job.says("still here");
+                continue;
+            }
+            1 => "stalled",
+            2 => {
+                job.exits(0);
+                "done"
+            }
+            3 => {
+                job.dies_from("KILL");
+                "failed"
+            }
+            _ => {
+                job.is_killed_from_outside();
+                "failed"
+            }
+        };
+        expected.push(format!("job{n} {state}"));
+    }
+    assert_eq!(machine.check(), expected);
+    assert_eq!(machine.check(), NOTHING);
+    for (n, job) in jobs.iter().enumerate() {
+        let expected = ["still here", "", "", "Exit code 137", "Stopped without an exit code"][n % 5];
+        assert_eq!(job.detail(), expected, "job{n}");
+    }
+}
+
+#[test]
+fn a_job_removed_or_added_during_a_check_is_left_as_it_is() {
+    let machine = Machine::new();
+    let (train, export) = (machine.start("train"), machine.start("export"));
+    train.exits(0);
+    export.exits(0);
+    let results = check::probe_all(machine.store.read().unwrap(), &machine.clock);
+    // The probes are done. Before their results are saved, one job goes and another comes.
+    machine.deadbeat(&["remove", &train.job.id, "--json"]);
+    let late = machine.start("late");
+    assert_eq!(machine.save(&results), ["export done"]);
+    let names: Vec<String> = machine.store.read().unwrap().into_iter().map(|job| job.name).collect();
+    assert_eq!(names, ["export", "late"]);
+    assert_eq!((late.state(), machine.job("late").checked), ("running".into(), 0));
+    assert_eq!(machine.check(), NOTHING);
+}
+
+#[test]
+fn a_very_large_log_is_read_only_at_its_end() {
+    let machine = Machine::new();
+    let (orders, worker) = machine.worker_command("train");
+    // A hole of 64 GiB: reading it all would take minutes and more memory than there is.
+    let script = r#"dd if=/dev/null bs=1M seek=65536 count=0 2>/dev/null; echo "epoch 1"; exec sh -c "$1" "$0""#;
+    let command = ["sh", "-c", script, worker.last().unwrap(), WORKER].map(String::from);
+    let train = machine.launch("train", 20, &command, Some(orders));
+    wait_until("the job writes past the hole", || fs::metadata(train.job.text("log")).is_ok_and(|log| log.len() > 1 << 36));
+    assert_eq!(machine.check(), NOTHING);
+    assert_eq!((train.state(), train.detail()), ("running".into(), "epoch 1".into()));
+    train.says("epoch 2");
+    train.exits(1);
+    assert_eq!(machine.check(), ["train failed"]);
+    assert_eq!(train.detail(), "Exit code 1: epoch 2");
+}
+
+#[test]
+fn a_job_whose_log_directory_is_deleted_is_over_when_it_ends() {
+    let machine = Machine::new();
+    let (train, export) = (machine.start("train"), machine.start("export"));
+    fs::remove_dir_all(machine.store.log_dir()).unwrap();
+    // With nowhere to write its exit code, how it ended is lost.
+    train.exits(0);
+    assert_eq!(machine.check(), ["train failed"]);
+    assert_eq!(train.detail(), "Stopped without an exit code");
+    // That check made the directory again, in time for the other job.
+    export.exits(0);
+    assert_eq!(machine.check(), ["export done"]);
+}
+
+#[test]
+fn a_command_that_leaves_something_running_is_done_when_it_ends_itself() {
+    let machine = Machine::new();
+    let command = ["sh", "-c", "sleep 300 & echo $!"].map(String::from);
+    let server = machine.launch("server", 20, &command, None);
+    server.wait_for_end();
+    assert_eq!(machine.check(), ["server done"]);
+    // It keeps the log open, and nobody stops it.
+    let left: i64 = server.detail().parse().unwrap();
+    assert_ne!(probe::start_ticks(left), "");
+    machine.clock.pass(DAY);
+    assert_eq!(machine.check(), NOTHING);
+}
+
+#[test]
+fn jobs_started_while_checks_run_are_all_kept_and_announced_once() {
+    let machine = Machine::new();
+    let names: Vec<String> = (0..8).map(|n| format!("job{n}")).collect();
+    let commands = names.iter().flat_map(|name| [vec!["run", "--name", name, "--", "true"], vec!["check"]]);
+    let running: Vec<_> = commands
+        .map(|args| Process(machine.command(&args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()))
+        .collect();
+    for mut command in running {
+        assert!(command.0.wait().unwrap().success());
+    }
+    for job in machine.store.read().unwrap() {
+        // No ticks: it had ended before they were read.
+        let ticks = job.text("ticks");
+        wait_until("the job ends", || ticks.is_empty() || probe::start_ticks(job.number("pid")) != ticks);
+    }
+    machine.deadbeat_check();
+    let sent = fs::read_to_string(machine.reply("notified")).unwrap();
+    let mut sent: Vec<&str> = sent.lines().collect();
+    sent.sort_unstable();
+    let expected: Vec<String> = names.iter().map(|name| notification("normal", &format!("{name} is done"), "")).collect();
+    assert_eq!(sent, expected);
+}
+
 /// What `kill -s SIGNAL PID` does with the pid that `deadbeat run` prints.
 fn signal_pid(worker: &Worker, signal: i32) {
     let pid = libc::pid_t::try_from(worker.job.number("pid")).unwrap();
